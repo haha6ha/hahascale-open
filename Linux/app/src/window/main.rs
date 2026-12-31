@@ -17,7 +17,9 @@ use hahascale::{
     session,
     text::{self, L},
 };
+use hahascale_serve::release::Source;
 use link::Status;
+use serde_json::json;
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
@@ -101,6 +103,8 @@ pub struct State {
     pub home: home::Home,
     pub ping: ping::Ping,
     release: Option<(String, [String; 2])>,
+    /// The user asked for the update of the notice.
+    updating: bool,
     checking: bool,
     /// The last look for an update of this run.
     checked: Option<Instant>,
@@ -460,6 +464,7 @@ impl App {
                 s.shared.clear();
             }
         });
+        self.updated(before.updating);
         let (page, busy) = self.get(|s| (s.page, s.busy));
         if busy {
             return;
@@ -670,7 +675,7 @@ impl App {
     pub fn check_release(&self, manual: bool) {
         // Every start looks once, and a program that keeps running looks again after six hours.
         let recent = self.get(|s| s.checked.is_some_and(|at| at.elapsed() < Duration::from_secs(6 * 3600)));
-        if !manual && (recent || !self.window.is_visible() || !self.update_check()) || self.get(|s| s.checking) {
+        if !manual && (recent || !self.window.is_visible() || !self.update_check()) || self.get(|s| s.checking || s.updating) {
             return;
         }
         self.set(|s| {
@@ -680,9 +685,15 @@ impl App {
         if manual {
             self.message(L("正在检查更新…", "Checking for updates…"));
         }
-        let look = || api::latest_release().map(|v| v.map(|v| (v, api::release_words())));
+        let source = self.update_source();
+        let look = move || api::latest_release(source).map(|v| v.map(|v| (v, api::release_words())));
         work(look, move |app, found| {
             app.set(|s| s.checking = false);
+            if source != app.update_source() {
+                // Chosen anew in the meantime.
+                app.set(|s| s.checked = None);
+                return app.check_release(manual);
+            }
             if manual {
                 app.message(match &found {
                     None => L("暂时无法检查更新，请稍后重试。", "Couldn't check for updates. Try again later."),
@@ -698,6 +709,57 @@ impl App {
     }
     pub fn update_check(&self) -> bool {
         text::read(&self.folder, "update-check.txt", 8).is_none_or(|v| v.trim() != "0")
+    }
+    pub fn update_source(&self) -> Source {
+        Source::parse(&text::read(&self.folder, "update-source.txt", 8).unwrap_or_default())
+    }
+    pub fn set_update_source(&self, source: Source) {
+        let saved = text::write(&self.folder, "update-source.txt", Some(source.word()));
+        if saved {
+            self.set(|s| (s.release, s.checked) = (None, None));
+        }
+        self.draw_settings();
+        if saved {
+            self.check_release(false);
+        } else {
+            self.message(L("无法保存设置。", "Could not save the setting."));
+        }
+    }
+    /// The service downloads and installs it, and starts again with the new version.
+    fn install_update(&self) {
+        if !self.get(|s| s.status.state != "none" && s.status.mine()) {
+            return self.message(L("请在终端运行 sudo hahascale update。", "Run sudo hahascale update in a terminal."));
+        }
+        self.set(|s| s.updating = true);
+        self.show_release();
+        let request = json!({"do": "update", "source": self.update_source().word()});
+        work(move || link::ask(request), |app, reply| {
+            if let Err(e) = reply {
+                app.set(|s| s.updating = false);
+                app.show_release();
+                if let Fail::Problem(e) = e {
+                    app.message(&e);
+                }
+            }
+        });
+    }
+    /// After an update this window goes on as the new program.
+    fn updated(&self, before: bool) {
+        let (version, running, asked) = self.get(|s| (s.status.version.clone(), s.status.updating, s.updating));
+        let replaced = || std::fs::read_link("/proc/self/exe").is_ok_and(|p| p.to_string_lossy().ends_with(" (deleted)"));
+        if !version.is_empty() && version != api::VERSION && replaced() {
+            use std::os::unix::process::CommandExt;
+            let mut next = std::process::Command::new(link::program().with_file_name("hahascale-window"));
+            if !self.window.is_visible() {
+                next.arg("--background");
+            }
+            let _ = next.exec();
+        }
+        if asked && before && !running && version == api::VERSION {
+            self.set(|s| (s.updating, s.release, s.checked) = (false, None, Some(Instant::now())));
+            self.show_release();
+            self.message(L("更新没有完成，请检查网络后重试，或在终端运行 sudo hahascale update。", "The update did not finish. Check your connection and try again, or run sudo hahascale update in a terminal."));
+        }
     }
     pub fn set_update_check(&self) {
         let on = !self.update_check();
@@ -725,10 +787,7 @@ impl App {
             });
             app.show_release();
         };
-        let update = ui::main_button(L("前往网页更新", "Update on the website"), move || {
-            app().open(settings::DOWNLOADS);
-            later(&app());
-        });
+        let update = ui::main_button(L("立即更新", "Update now"), || app().install_update());
         let wait = ui::soft_button(L("稍后", "Later"), move || later(&app()));
         // Outside the scrolled page, so the narrowest line decides how tall the window has to be.
         let wide = |label: gtk::Label| {
@@ -740,7 +799,11 @@ impl App {
         if !words.is_empty() {
             body.push(wide(ui::label(words, 14, Tint::Muted, false)).gap(6, 0).any());
         }
-        body.push(ui::beside(update.after(6).any(), wait.any()).gap(8, 0).any());
+        body.push(if self.get(|s| s.updating) {
+            wide(ui::label(L("正在下载并安装更新…", "Downloading and installing the update…"), 14, Tint::Violet, false)).gap(10, 0).any()
+        } else {
+            ui::beside(update.after(6).any(), wait.any()).gap(8, 0).any()
+        });
         let body = ui::stack(body);
         self.notice.add(&ui::card(body.any(), "plaincard", 14, 14).side(16).gap(8, 12));
         self.notice.show_all();
@@ -884,6 +947,7 @@ fn build(owner: &gtk::Application) {
             home: home::Home::default(),
             ping: ping::Ping::new(&folder),
             release: None,
+            updating: false,
             checking: false,
             checked: None,
             page_live: vec![],

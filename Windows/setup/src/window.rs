@@ -42,9 +42,11 @@ const OLDER: usize = 5;
 const REMOVE: usize = 6;
 const DESKTOP: usize = 7;
 const TERMS: usize = 8;
+const COMMAND: usize = 9;
 /// Left, top, width and height at 96 dots per inch.
-const BUTTONS: [(usize, [i32; 4]); 7] = [
-    (DESKTOP, [33, 226, 495, 31]),
+const BUTTONS: [(usize, [i32; 4]); 8] = [
+    (DESKTOP, [33, 221, 495, 24]),
+    (COMMAND, [33, 245, 495, 24]),
     (PLACE, [422, 172, 106, 36]),
     (OLDER, [32, 318, 182, 42]),
     (REMOVE, [222, 318, 146, 42]),
@@ -62,6 +64,8 @@ struct Ui {
     bytes: u64,
     busy: Option<u32>,
     done: Option<Outcome>,
+    /// Started by the program: no click, and no window left behind.
+    update: bool,
     dpi: i32,
 }
 thread_local!(static UI: RefCell<Option<Ui>> = const { RefCell::new(None) });
@@ -127,6 +131,11 @@ impl Ui {
                 l("请从开始菜单打开 hahascale。", "Open hahascale from the Start menu.")
             }
             .to_owned();
+            match o.path {
+                Some(true) => out += l("新打开的命令行窗口可以使用 hahascale 命令。", " The hahascale command works in new command prompts."),
+                Some(false) => out += l("未能更改 PATH，请在 Windows 的环境变量设置中手动更改。", " PATH could not be changed. Change it in the environment variables of Windows."),
+                None => {}
+            }
             if o.kept {
                 out += "\n";
                 out += l("保留了原安装目录中的部分文件。", "Some files from the previous installation were kept.");
@@ -163,6 +172,7 @@ impl Ui {
             OLDER => name(Action::Downgrade),
             REMOVE => name(Action::Uninstall),
             TERMS => l("安装或更新即表示同意用户协议和隐私政策（点此查看）", "By installing you accept the terms and privacy policy (view)").into(),
+            COMMAND => l("添加到 PATH，可在 cmd 和 PowerShell 中使用 hahascale 命令", "Add hahascale to PATH, for cmd and PowerShell").into(),
             _ => l("创建或更新 hahascale 桌面快捷方式", "Create or update the hahascale desktop shortcut").into(),
         }
     }
@@ -271,7 +281,7 @@ impl Ui {
         self.rounded(dc, self.rect([32, 162, if whole { 496 } else { 382 }, 56]), CARD, CARD, 12);
         let folder = self.plan.root.to_string_lossy();
         self.text(dc, &folder, self.rect([44, 162, if whole { 472 } else { 358 }, 56]), (9, false), GREY, DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS);
-        self.text(dc, &self.note(), self.rect([32, 259, 496, 48]), (9, false), if failed { rgb(158, 70, 0) } else { GREY }, DT_WORDBREAK);
+        self.text(dc, &self.note(), self.rect([32, 271, 496, 44]), (9, false), if failed { rgb(158, 70, 0) } else { GREY }, DT_WORDBREAK);
         if let Some(n) = self.busy {
             self.rounded(dc, self.rect([32, 236, 496, 8]), LINE, LINE, 4);
             if n > 1 {
@@ -297,7 +307,7 @@ fn refresh(window: HWND) {
             EnableWindow(b, state.busy.is_none().into());
             let show = if state.visible(id) { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
             SetWindowPos(b, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE | show);
-            if id == DESKTOP {
+            if matches!(id, DESKTOP | COMMAND) {
                 let old = SendMessageW(b, WM_GETFONT, 0, 0);
                 SendMessageW(b, WM_SETFONT, font as usize, 0);
                 if old != 0 {
@@ -415,15 +425,15 @@ fn confirmed(window: HWND, action: Action, plan: &Plan) -> bool {
     };
     message(window, "hahascale", &text, MB_YESNO | icon | MB_DEFBUTTON2) == IDYES
 }
-fn apply(window: HWND, action: Action) {
+fn apply(window: HWND, action: Action, asked: bool) {
     let Some((Some(job), plan, true)) = ui(|u| (u.job.clone(), u.plan.clone(), u.idle())) else {
         return;
     };
-    if !confirmed(window, action, &plan) {
+    if asked && !confirmed(window, action, &plan) {
         return;
     }
     // SAFETY: a control of this window.
-    let desktop = unsafe { IsDlgButtonChecked(window, DESKTOP as i32) == BST_CHECKED };
+    let [desktop, path] = [DESKTOP, COMMAND].map(|id| unsafe { IsDlgButtonChecked(window, id as i32) == BST_CHECKED });
     ui(|u| (u.action, u.busy) = (action, Some(0)));
     refresh(window);
     let to = window as usize;
@@ -435,7 +445,7 @@ fn apply(window: HWND, action: Action) {
         let result: Result<Outcome> = match action {
             Action::Uninstall if package.remover_only() => crate::remove_own(d, package, &progress),
             Action::Uninstall => d.uninstall_all(&plan, package, &progress),
-            _ => Package::read(package.image.clone()).map_err(Fault::from).and_then(|p| d.install(&plan, p, desktop, action == Action::Downgrade, &progress)),
+            _ => Package::read(package.image.clone()).map_err(Fault::from).and_then(|p| d.install(&plan, p, desktop, path, action == Action::Downgrade, &progress)),
         };
         post(DONE, 0, Box::into_raw(Box::new(result)) as isize);
     });
@@ -460,6 +470,9 @@ fn done(window: HWND, result: Result<Outcome>) {
     unsafe { SetFocus(GetDlgItem(window, ACCEPT as i32)) };
     if let Some(Some((title, text))) = error {
         message(window, &title, &text, MB_ICONWARNING);
+    } else if ui(|u| u.update && u.done.is_some_and(|o| o.restarted && !o.launch_failed)) == Some(true) {
+        // SAFETY: this window. Its loop ends.
+        unsafe { DestroyWindow(window) };
     }
 }
 fn terms(window: HWND) {
@@ -479,9 +492,9 @@ fn command(window: HWND, id: usize) {
         // SAFETY: this window. Its loop ends.
         CANCEL => _ = unsafe { DestroyWindow(window) },
         ACCEPT if !idle => _ = unsafe { DestroyWindow(window) },
-        ACCEPT => apply(window, action),
-        OLDER => apply(window, Action::Downgrade),
-        REMOVE => apply(window, Action::Uninstall),
+        ACCEPT => apply(window, action, true),
+        OLDER => apply(window, Action::Downgrade, true),
+        REMOVE => apply(window, Action::Uninstall, true),
         PLACE => place(window),
         TERMS => terms(window),
         LANGUAGE => {
@@ -533,13 +546,13 @@ unsafe extern "system" fn on(window: HWND, kind: u32, a: WPARAM, b: LPARAM) -> L
     0
 }
 fn state(job: Option<Arc<(Deployment<Real>, Package)>>, plan: Plan, bytes: u64) -> Ui {
-    Ui { job, action: plan.action, plan, bytes, busy: None, done: None, dpi: 96 }
+    Ui { job, action: plan.action, plan, bytes, busy: None, done: None, update: false, dpi: 96 }
 }
-pub fn show(d: Deployment<Real>, package: Package, plan: Plan, desktop: bool) -> io::Result<()> {
+pub fn show(d: Deployment<Real>, package: Package, plan: Plan, ticked: [bool; 2], update: bool) -> io::Result<()> {
     let bytes = bundle::size(&package.files);
-    open(state(Some(Arc::new((d, package))), plan, bytes), desktop)
+    open(Ui { update, ..state(Some(Arc::new((d, package))), plan, bytes) }, ticked)
 }
-fn open(mut state: Ui, desktop: bool) -> io::Result<()> {
+fn open(mut state: Ui, ticked: [bool; 2]) -> io::Result<()> {
     // SAFETY: the class and names live through the calls. All messages are
     // handled on this thread.
     unsafe {
@@ -568,10 +581,12 @@ fn open(mut state: Ui, desktop: bool) -> io::Result<()> {
         UI.set(Some(state));
         BufferedPaintInit();
         for (id, _) in BUTTONS {
-            let look = if id == DESKTOP { BS_AUTOCHECKBOX } else { BS_OWNERDRAW } as u32;
+            let look = if matches!(id, DESKTOP | COMMAND) { BS_AUTOCHECKBOX } else { BS_OWNERDRAW } as u32;
             CreateWindowExW(0, wide("BUTTON").as_ptr(), null(), WS_CHILD | WS_TABSTOP | look, 0, 0, 0, 0, window, id as _, instance, null());
         }
-        CheckDlgButton(window, DESKTOP as i32, if desktop { BST_CHECKED } else { BST_UNCHECKED });
+        for (id, on) in [DESKTOP, COMMAND].into_iter().zip(ticked) {
+            CheckDlgButton(window, id as i32, if on { BST_CHECKED } else { BST_UNCHECKED });
+        }
         refresh(window);
         let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY), &mut m);
@@ -580,6 +595,10 @@ fn open(mut state: Ui, desktop: bool) -> io::Result<()> {
         SetWindowPos(window, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_SHOWWINDOW);
         // Removing is never one accidental Enter away.
         SetFocus(GetDlgItem(window, if first { ACCEPT } else { LANGUAGE } as i32));
+        if let Some(plan) = ui(|u| (u.update && u.plan.action != Action::Uninstall).then(|| u.plan.clone())).flatten() {
+            let older = plan.installed.is_some_and(|v| v > Version::own());
+            apply(window, if older { Action::Downgrade } else { plan.action }, false);
+        }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             if IsDialogMessageW(window, &msg) == 0 {

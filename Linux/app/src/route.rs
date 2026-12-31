@@ -47,6 +47,11 @@ impl Net {
         let apart = !mesh.has(start.into()) && !net.has(mesh.start.into());
         (start & net.mask() == start && private && apart).then_some(net)
     }
+    /// One address of the internet, for a site behind an app connector.
+    pub fn site(net: hahascale_runtime::subnet::Net) -> Option<Self> {
+        let ip = net.to_string().strip_suffix("/32")?.parse().ok()?;
+        hahascale_runtime::subnet::public(ip).then_some(Self { start: ip.into(), bits: 32 })
+    }
     fn mask(self) -> u32 {
         u32::MAX << (32 - self.bits)
     }
@@ -218,7 +223,9 @@ impl Router {
             good &= ip(&format!("rule add from {net} to {MESH} lookup {TABLE} priority {TABLE}"));
         }
         self.forward(&plan.provide);
-        good && firewall::share_subnets(LINK, &subnets, plan.hide, plan.stateful)
+        // The answers of a site come back only if it saw this computer.
+        let hidden: Vec<_> = plan.provide.iter().filter(|n| plan.hide || hahascale_runtime::subnet::public(n.start.into())).map(Net::to_string).collect();
+        good && firewall::share_subnets(LINK, &subnets, &hidden, plan.stateful)
     }
     /// Only the interfaces that need it, and only while the system does not forward anyway.
     fn forward(&mut self, provide: &[Net]) {

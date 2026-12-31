@@ -11,10 +11,12 @@ use crate::{
     session::{Note, Session},
     store::{Reconnect, Store, Theme},
     ui::*,
+    update::Outcome,
     win::{self, Outside, Ui, Win},
 };
 use std::{
     collections::HashMap,
+    path::Path,
     rc::Rc,
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -67,6 +69,7 @@ struct Bubble {
 struct Ask {
     text: String,
     yes: Act,
+    no: Option<Act>,
 }
 struct Popup {
     menu: Menu,
@@ -176,7 +179,14 @@ pub struct App {
     pub searching: bool,
 
     pub ping: crate::ping::Test,
+    pub hooks: crate::console::Hooks,
     pub prefs: crate::prefs::Prefs,
+    pub remote: crate::remote::Remote,
+    /// Who may sign in here. False until the server has said it.
+    pub ssh_rules: std::sync::Arc<std::sync::Mutex<serde_json::Value>>,
+    /// Keys of new devices that this window has asked about.
+    pub unsigned_seen: std::collections::BTreeSet<String>,
+    pub network: crate::network::Network,
     pub pair: Option<crate::transfer::Pair>,
     pub transfer_from: &'static str,
     /// Which side of the shares is shown.
@@ -187,6 +197,8 @@ pub struct App {
     pub release: Option<crate::api::Release>,
     pub checking: bool,
     pub asked_release: bool,
+    /// How much of an update has arrived, in percent.
+    pub updating: Option<u32>,
     pub checked: Option<Instant>,
     pub demo: bool,
 }
@@ -321,7 +333,12 @@ impl App {
             discovered: Instant::now(),
             searching: false,
             ping: crate::ping::Test::new(store.ping_count().unwrap_or(10)),
+            hooks: Default::default(),
             prefs: Default::default(),
+            remote: Default::default(),
+            ssh_rules: std::sync::Arc::new(std::sync::Mutex::new(false.into())),
+            unsigned_seen: Default::default(),
+            network: Default::default(),
             pair: None,
             transfer_from: "account",
             incoming: false,
@@ -329,6 +346,7 @@ impl App {
             release: None,
             checking: false,
             asked_release: false,
+            updating: None,
             checked: None,
             demo: false,
             store,
@@ -442,14 +460,27 @@ impl App {
         self.popup = None;
         self.stop_editing();
         self.focus = Some(l("确认", "Confirm").into());
-        self.ask = Some(Ask { text: text.into(), yes: act(yes) });
+        self.ask = Some(Ask { text: text.into(), yes: act(yes), no: None });
         self.dirty = true;
+    }
+    pub fn ask_either(&mut self, text: impl Into<String>, yes: impl Fn(&mut App) + 'static, no: impl Fn(&mut App) + 'static) {
+        self.approve(text, yes);
+        if let Some(a) = &mut self.ask {
+            a.no = Some(act(no));
+        }
+    }
+    pub fn asking(&self) -> bool {
+        self.ask.is_some()
+    }
+    /// Another answer has come in the meantime.
+    pub fn close_question(&mut self) {
+        (self.ask, self.focus, self.dirty) = (None, None, true);
     }
     pub fn unask(&mut self, yes: bool) {
         self.focus = None;
         self.dirty = true;
-        if let Some(a) = self.ask.take().filter(|_| yes) {
-            (a.yes)(self);
+        if let Some(f) = self.ask.take().and_then(|a| if yes { Some(a.yes) } else { a.no }) {
+            f(self);
         }
     }
 
@@ -1239,7 +1270,7 @@ impl App {
         }
     }
     fn pinged(&mut self, p: Ping) {
-        if self.page() == "ping" && p.id == self.ping.id {
+        if !self.hooks.pinged(&p) && self.page() == "ping" && p.id == self.ping.id {
             self.ping_update(p);
         }
     }
@@ -1247,12 +1278,13 @@ impl App {
     // ---- updates ----
 
     pub fn check_release(&mut self, manual: bool) {
-        if self.closing || self.demo || !manual && (!self.background || !self.win.visible()) {
+        let auto = self.store.auto_update() && std::env::current_exe().is_ok_and(|p| crate::update::installed(p.parent().unwrap_or(&p)));
+        if self.closing || self.demo || self.updating.is_some() || !manual && (!self.background || !auto && !self.win.visible()) {
             return;
         }
         // Every start looks once, and a program that keeps running looks again after six hours.
         let recent = self.checked.is_some_and(|t| t.elapsed() < Duration::from_secs(6 * 3600));
-        if !manual && (recent || !self.store.update_check()) {
+        if !manual && (recent || !auto && !self.store.update_check()) {
             return;
         }
         if manual {
@@ -1265,16 +1297,25 @@ impl App {
         self.checking = true;
         self.checked = Some(Instant::now());
         let ui = self.ui.clone();
+        let source = self.store.update_source();
         std::thread::spawn(move || {
-            let latest = crate::api::latest_release();
+            let latest = crate::api::latest_release(source);
             ui.post(move |a| {
                 a.checking = false;
+                if source != a.store.update_source() {
+                    // Chosen anew in the meantime.
+                    a.checked = None;
+                    let asked = std::mem::take(&mut a.asked_release);
+                    return a.check_release(asked);
+                }
                 let asked = std::mem::take(&mut a.asked_release) && a.page() == "account";
                 match latest {
                     Some(v) => {
                         a.release = Some(v).filter(|v| Some(v.version) > crate::api::version(crate::api::VERSION));
                         if asked {
                             a.say(if a.release.is_none() { l("已是最新版本。", "You're up to date.") } else { "" });
+                        } else if auto {
+                            a.install_update();
                         }
                     }
                     None if asked => a.say(l("暂时无法检查更新，请稍后重试。", "Couldn't check for updates. Try again later.")),
@@ -1289,27 +1330,56 @@ impl App {
         self.checked = Some(Instant::now());
         self.dirty = true;
     }
+    /// Downloads the version of the notice and hands over to its installer.
+    fn install_update(&mut self) {
+        let Some(found) = self.release.as_ref().and_then(|r| r.found.clone()).filter(|_| self.updating.is_none()) else { return };
+        let (Some(data), Ok(program)) = (self.store.folder().map(Path::to_owned), std::env::current_exe()) else { return };
+        self.updating = Some(0);
+        self.dirty = true;
+        let ui = self.ui.clone();
+        std::thread::spawn(move || {
+            let last = std::cell::Cell::new(0);
+            let progress = |n: u32| {
+                if last.replace(n) != n {
+                    ui.post(move |a| {
+                        a.updating = Some(n);
+                        a.dirty = true;
+                    });
+                }
+            };
+            let done = crate::update::install(&found, program.parent().unwrap_or(&program), &data, progress);
+            ui.post(move |a| {
+                a.updating = None;
+                a.later_release();
+                match done {
+                    Ok(Outcome::Started) => a.say(l("安装程序正在更新 hahascale。", "The installer is updating hahascale.")),
+                    Ok(Outcome::Saved(path)) => {
+                        a.say(format!("{}{}", l("免安装版已保存，请退出后解压使用：", "The portable version was saved. Quit, then extract it: "), path.display()));
+                        if let Some(folder) = path.parent() {
+                            a.browse(&folder.to_string_lossy());
+                        }
+                    }
+                    Err(e) => a.say(e),
+                }
+            });
+        });
+    }
     fn release_notice(&self, page: &str) -> Option<Node> {
         let release = self.release.as_ref().filter(|_| matches!(page, "login" | "home" | "account"))?;
         let v = release.version;
         let title = format!("{}{}.{}.{}", l("有新版本  ·  hahascale ", "Update available  ·  hahascale "), v.0, v.1, v.2);
-        let open = |a: &mut App| {
-            let url = format!("{}/downloads.html#windows", crate::store::SITE);
-            if a.browse(&url) {
-                a.later_release();
-            } else {
-                a.say(format!("{}{url}", l("请在浏览器打开 ", "Open in your browser: ")));
-            }
-        };
         let mut body = vec![text(title, 15., Tone::Ink).bold()];
         let words = &release.words[usize::from(crate::lang::english())];
         if !words.is_empty() {
             body.push(text(words.as_str(), 14., Tone::Muted).top(6.));
         }
-        body.push(wrap(vec![
-            primary(l("前往网页更新", "Update on the website"), open).top(8.),
-            button(l("稍后", "Later"), App::later_release).margin(6., 8., 6., 0.),
-        ]));
+        body.push(match self.updating {
+            Some(n) => text(format!("{}{n}%", l("正在下载更新… ", "Downloading the update… ")), 14., Tone::Violet).top(10.),
+            None => wrap(vec![
+                primary(l("立即更新", "Update now"), App::install_update).top(8.),
+                button(l("稍后", "Later"), App::later_release).margin(6., 8., 6., 0.),
+            ]),
+        });
         let x = if page == "account" { 0. } else { 12. };
         Some(card(col(body), 12.).margin(x, 8., x, 0.))
     }

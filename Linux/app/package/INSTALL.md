@@ -48,9 +48,13 @@ sudo hahascale up
 | `sudo hahascale syspolicy list` | 查看管理员固定的设置 |
 | `hahascale bugreport` | 在当前目录生成诊断报告，不会上传 |
 | `hahascale completion bash` | 输出命令补全脚本，也支持 zsh、fish |
-| `hahascale version`、`sudo hahascale update` | 显示版本、更新 |
+| `hahascale cert 名称` | 取得浏览器信任的证书，供 `serve --https` 使用。`cert off` 停用 |
+| `hahascale lock` | 要求新设备先由已有设备签名才能互访 |
+| `hahascale appc-routes`、`hahascale set --advertise-connector=example.com` | 让其他设备经本机访问指定网站。对方需开启 `--accept-routes` |
+| `hahascale configure kubeconfig 名称 --from 文件` | 生成访问另一台设备上 Kubernetes 的配置 |
+| `hahascale version`、`sudo hahascale update` | 显示版本、更新。`--version 2.2.0` 安装指定版本，`--source github` 从 GitHub 下载 |
 
-命令和选项尽量与 Tailscale 同名。`cert`、`lock`、`appc-routes`、`--advertise-connector`、`--relay-server-port` 暂不支持，`--login-server` 不开放，运行时会明确提示。直接发文件要求两台都是 1.9.5 或更新的 Linux 版，并启用虚拟网卡。`hahascale 命令 --help` 查看全部选项。
+命令和选项尽量与 Tailscale 同名。`--relay-server-port` 暂不支持，`--login-server` 不开放，运行时会明确提示。直接发文件要求两台都是 1.9.5 或更新的 Linux 版，并启用虚拟网卡。`hahascale 命令 --help` 查看全部选项。
 
 - 首次运行 `up` 的用户之后不需要 sudo，其他用户只能查看状态和 Ping。
 - 能登录你账号的人都可以在用户中心为本机创建公开链接，把填写的端口开放到互联网。不需要时运行 `hahascale funnel deny`。
@@ -134,9 +138,13 @@ The first command detects the system, checks the SHA-256 and installs about 4 MB
 | `sudo hahascale syspolicy list` | Show the settings fixed by the administrator |
 | `hahascale bugreport` | Write a diagnostic report to the current folder. Nothing is uploaded |
 | `hahascale completion bash` | Print the completion script. zsh and fish work too |
-| `hahascale version`, `sudo hahascale update` | Show the version, update |
+| `hahascale cert NAME` | Get a certificate that browsers trust, used by `serve --https`. `cert off` stops using it |
+| `hahascale lock` | Require an existing device to sign new ones before they can connect |
+| `hahascale appc-routes`, `hahascale set --advertise-connector=example.com` | Let other devices reach these websites through this one. They need `--accept-routes` |
+| `hahascale configure kubeconfig NAME --from FILE` | Write a config for Kubernetes on another device |
+| `hahascale version`, `sudo hahascale update` | Show the version, update. `--version 2.2.0` installs that version and `--source github` downloads from GitHub |
 
-Commands and options use the names of Tailscale where possible. `cert`, `lock`, `appc-routes`, `--advertise-connector` and `--relay-server-port` are not supported yet and `--login-server` is not available. The program says so when you use them. Sending files directly needs Linux version 1.9.5 or later and the virtual adapter on both devices. `hahascale COMMAND --help` lists all options.
+Commands and options use the names of Tailscale where possible. `--relay-server-port` is not supported yet and `--login-server` is not available. The program says so when you use them. Sending files directly needs Linux version 1.9.5 or later and the virtual adapter on both devices. `hahascale COMMAND --help` lists all options.
 
 - The user who first runs `up` does not need sudo afterwards. Other users can only see the status and ping.
 - Anyone who can sign in to your account can create public links to this device in the user center, which open the chosen port to the Internet. Run `hahascale funnel deny` if you do not need them.

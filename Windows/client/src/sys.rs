@@ -6,6 +6,7 @@ use std::{
     os::windows::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     ptr::{null, null_mut},
+    sync::{Mutex, MutexGuard},
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, LocalFree, HANDLE},
@@ -29,6 +30,10 @@ pub fn bad() -> io::Error {
 }
 pub fn last() -> io::Error {
     io::Error::last_os_error()
+}
+
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Free of control, format and line separator characters.

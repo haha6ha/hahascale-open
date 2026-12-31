@@ -3,7 +3,8 @@
 //! each `ui.call` is one uninterrupted step.
 use crate::{
     adapter::Broker,
-    api::{lock, Cancel},
+    api::{Cancel},
+    sys::lock,
     app::*,
     engine::Command,
     exit::{address, Directory},
@@ -120,7 +121,7 @@ impl App {
             })
         });
     }
-    fn browser_sign_in(&mut self) {
+    pub fn browser_sign_in(&mut self) {
         if self.working || self.session.is_some() {
             return;
         }
@@ -174,6 +175,7 @@ impl App {
             return;
         }
         let ready = code.is_some();
+        self.hooks.code(code.as_deref());
         self.show("browser-login", move |_| browser_form(code.as_deref()));
         if ready {
             self.open_device_page();
@@ -287,7 +289,7 @@ impl App {
             }
         });
     }
-    fn change_connection(&mut self, automatic: bool) {
+    pub fn change_connection(&mut self, automatic: bool) {
         let Some(s) = self.session.clone() else { return };
         if self.working || self.changing || self.closing || self.auto_attempt || automatic && !self.may_retry() {
             return;
@@ -528,6 +530,9 @@ impl App {
         self.win.after("poll", Duration::from_secs(self.poll_every), |a| {
             a.poll();
             a.refresh_devices();
+            if a.store.auto_update() {
+                a.check_release(false);
+            }
         });
     }
     pub fn start_polling(&mut self) {
@@ -591,6 +596,11 @@ impl App {
                     a.dirty = true;
                     a.loaded();
                     a.check_ping();
+                    if !a.stale {
+                        a.sync_station();
+                        a.sync_remote();
+                        a.sync_network();
+                    }
                     if a.sid == tag.sid && crate::app::epoch(a) != tag.epoch && !a.paused && !a.working && !a.closing {
                         a.refresh_devices();
                     }
@@ -705,6 +715,8 @@ fn connected(ui: &Ui, s: &Arc<Session>, sid: u64) -> Option<bool> {
         let fresh = matches!(a.page(), "login" | "browser-login") && !a.load_saved_exit && !a.paused;
         a.my_ip = ip;
         a.paused = false;
+        a.remote.fresh();
+        a.network.fresh();
         if fresh {
             // A new sign-in does not inherit the choice of an earlier one.
             a.store.save_exit(None);
@@ -785,7 +797,7 @@ pub fn release(ui: &Ui, keep: bool) -> Option<()> {
     }
     Some(())
 }
-fn device_page() -> String {
+pub fn device_page() -> String {
     format!("{}/user/#/device", crate::store::SITE)
 }
 fn login_bar() -> Node {

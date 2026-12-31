@@ -1,7 +1,8 @@
 //! Text and small files between two devices of one account, relayed by the
 //! server.
 use crate::{
-    api::{invalid, lock, Api, Res},
+    api::{invalid, Api, Res},
+    sys::lock,
     app::*,
     gfx::Tone,
     json::{object, Json},

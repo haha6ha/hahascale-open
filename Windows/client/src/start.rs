@@ -93,6 +93,10 @@ fn normal(background: bool) -> Result<(), i32> {
             })
         });
     }
+    if let Some(data) = a.store.folder() {
+        crate::update::clean(data);
+    }
+    crate::console::listen(&a.ui);
     Autostart::new().repair();
     let done = win::run(a, "hahascale", |a| {
         let tip = a.tray_tip();
@@ -116,6 +120,9 @@ pub fn start() -> i32 {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     if adapter::is_helper(&args) {
         return adapter::helper(&args);
+    }
+    if args == [crate::sshd::HELPER] {
+        return crate::sshd::helper();
     }
     #[cfg(debug_assertions)]
     if let ["--fixture", address] = args[..] {

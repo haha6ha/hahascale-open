@@ -1,18 +1,32 @@
 [package]
 name = "hahascale"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
+default-run = "hahascale"
+
+[[bin]]
+name = "hahascale"
+path = "src/main.rs"
+
+# The command line. It only talks to the program above.
+[[bin]]
+name = "hahascale-cli"
+path = "src/cli.rs"
 
 # One program: window, tray, tunnel engine and the elevated adapter helper.
 # HTTPS, TLS, key protection and drawing all come from Windows.
 [dependencies]
 hahascale-core = { path = "../../Native", features = ["modern", "pair"] }
 hahascale-links = { path = "../../Native/Links" }
+hahascale-serve = { path = "../../Native/Serve" }
 hahascale-runtime = { path = "../../Native/Runtime", default-features = false, features = ["hosted"] }
 socket2 = "0.6"
 if-addrs = "0.14"
+russh = { version = "0.67", default-features = false, features = ["ring"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync", "macros"] }
 windows-sys = { version = "0.61.2", features = [
   "Wdk_System_SystemServices",
   "Win32_Globalization",
@@ -31,6 +45,7 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_Security_WinTrust",
   "Win32_Storage_FileSystem",
   "Win32_System_Com",
+  "Win32_System_Console",
   "Win32_System_DataExchange",
   "Win32_System_Environment",
   "Win32_System_IO",
@@ -40,6 +55,7 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_System_Pipes",
   "Win32_System_Registry",
   "Win32_System_RemoteDesktop",
+  "Win32_System_Services",
   "Win32_System_SystemInformation",
   "Win32_System_SystemServices",
   "Win32_System_Threading",

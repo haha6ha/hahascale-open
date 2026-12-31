@@ -14,7 +14,7 @@ $job = Join-Path $local ('build-' + [Guid]::NewGuid().ToString('N'))
 $src = Join-Path $PSScriptRoot 'app\src\main'
 $bin = Join-Path $PSScriptRoot 'bin'
 $variant=if($Release){'release'}else{'debug'}
-$apk = Join-Path $bin "hahascale-Android-2.2.0-$variant.apk"
+$apk = Join-Path $bin "hahascale-Android-2.3.0-$variant.apk"
 if ($ReleaseDirectory) {
     $dist = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\dist'))
     $bin = [IO.Path]::GetFullPath($ReleaseDirectory)
@@ -81,7 +81,7 @@ function Complete-Package([string]$folder, [string]$expectedClass, [string]$outp
     $metadata = Invoke-BuildStep "$tools\aapt.exe" dump badging "$folder\signed.apk"
     if($Release -and (!($metadata -match "^package: name='link\.haha\.p2p\.app'") -or
         !($metadata -match "^launchable-activity: name='link\.haha\.p2p\.MainActivity'"))) {throw 'Invalid release package or launcher'}
-    if (!($metadata -match "versionCode='2200' versionName='2.2.0'") -or
+    if (!($metadata -match "versionCode='2300' versionName='2.3.0'") -or
         !($metadata -match "^sdkVersion:'21'") -or !($metadata -match "^targetSdkVersion:'35'")) {throw 'Unexpected APK version or SDK'}
     Invoke-BuildStep "$java\java.exe" @opts -cp "$job\test;$tools\lib\d8.jar" link.haha.p2p.ApiLevelTest $apiLevels $platform "$tools\core-lambda-stubs.jar" "$folder\signed.apk"
     $metadata | Select-String 'package:|sdkVersion:|targetSdkVersion:|uses-permission:|launchable-activity:'
@@ -97,7 +97,7 @@ try {
     Invoke-BuildStep "$java\javac.exe" @compiler -cp "$job\test" -d "$job\test" "$src\java\link\haha\p2p\DirectConsent.java" "$PSScriptRoot\tests\DirectConsentTest.java"
     Invoke-BuildStep "$java\java.exe" @opts -cp "$job\test" link.haha.p2p.DirectConsentTest
     Invoke-BuildStep "$java\javac.exe" @compiler -cp "$job\test" -d "$job\test" "$src\java\link\haha\p2p\ReleaseCheck.java" "$PSScriptRoot\tests\ReleaseCheckTest.java"
-    Invoke-BuildStep "$java\java.exe" @opts -cp "$job\test" link.haha.p2p.ReleaseCheckTest '2.2.0'
+    Invoke-BuildStep "$java\java.exe" @opts -cp "$job\test" link.haha.p2p.ReleaseCheckTest '2.3.0'
     foreach ($name in 'ReconnectPolicy','PeerSeal') {
         Invoke-BuildStep "$java\javac.exe" @compiler -cp "$job\test" -d "$job\test" "$src\java\link\haha\p2p\$name.java" "$PSScriptRoot\tests\${name}Test.java"
         Invoke-BuildStep "$java\java.exe" @opts -cp "$job\test" "link.haha.p2p.${name}Test"
@@ -142,7 +142,7 @@ try {
         New-Item -ItemType Directory -Path "$smoke\classes","$smoke\dex" -Force | Out-Null
         Invoke-BuildStep "$tools\aapt2.exe" link -I $platform --manifest "$PSScriptRoot\tests\AndroidManifest.xml" -o "$smoke\raw.apk"
         Invoke-BuildStep "$java\javac.exe" @compiler -source 8 -target 8 -bootclasspath "$tools\core-lambda-stubs.jar;$platform" -d "$smoke\classes" "$PSScriptRoot\tests\SmokeTest.java"
-        Complete-Package $smoke 'Llink/haha/p2p/smoke/SmokeTest;' "$bin\hahascale-Android-2.2.0-smoke.apk"
+        Complete-Package $smoke 'Llink/haha/p2p/smoke/SmokeTest;' "$bin\hahascale-Android-2.3.0-smoke.apk"
     }
 } finally {
     $env:HAHA_SIGN_RELEASE = $prevReleasePass

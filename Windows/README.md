@@ -1,4 +1,4 @@
-# hahascale 2.2.0 · Windows x64
+# hahascale 2.3.0 · Windows x64
 
 [中文](#中文) · [English](#english)
 
@@ -20,6 +20,14 @@
 3. 首次连接时 Windows 会询问一次管理员授权，用来创建虚拟网卡。拒绝后仍可在程序内 Ping 和互传，但其他程序不能访问组网地址。
 4. 要让这台电脑通过另一台设备上网，在「出口节点」中选择它。要把本机的网络提供给别人，选「将本机用作出口节点」。获准的设备会使用你的公网 IP 和流量，请只对信任的设备开启。
 5. 关闭窗口后程序留在托盘。右键托盘图标可以退出。
+
+### 命令行
+
+安装时勾选「添加到 PATH」，就可以在 cmd 和 PowerShell 中使用 `hahascale`。名称和选项与 Linux 一致，`hahascale help` 列出全部命令。免安装版的命令在 `cli` 文件夹里。
+
+### 更新
+
+点提示卡片上的「立即更新」即可，也可以运行 `hahascale update`。设置里的「更新来源」可选官网（默认）或 GitHub。`hahascale update --version 2.2.0` 安装指定版本。免安装版只把 ZIP 存到「下载」文件夹。
 
 ### 安全
 
@@ -49,6 +57,14 @@ The installer has no digital signature. Compare its SHA-256 with the download pa
 3. On the first connection Windows asks once for administrator approval, to create the virtual adapter. If you decline, Ping and transfers inside the app still work, but other programs cannot reach the private addresses.
 4. To send this PC's Internet traffic through another device, select it under Exit node. To offer this PC's network, choose Run as exit node. Permitted devices then use your public IP and bandwidth, so do this only for devices you trust.
 5. Closing the window keeps the app in the tray. Right-click the tray icon to quit.
+
+### Command line
+
+Tick "Add hahascale to PATH" in the installer to use `hahascale` in cmd and PowerShell. Names and options match Linux, and `hahascale help` lists every command. In the portable copy the command is in the `cli` folder.
+
+### Updating
+
+Choose "Update now" on the notice, or run `hahascale update`. "Update source" in Settings is the official website (default) or GitHub. `hahascale update --version 2.2.0` installs that version. The portable copy only saves the ZIP to Downloads.
 
 ### Security
 

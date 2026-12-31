@@ -8,9 +8,8 @@ use hahascale::{
     say,
     text::{self, L},
 };
+use hahascale_serve::release::Source;
 use serde_json::{json, Value};
-
-pub const DOWNLOADS: &str = "https://haha2.cc.cd/downloads.html#linux";
 
 pub fn event_time(value: &str) -> String {
     when(value)
@@ -22,6 +21,12 @@ fn language_name(choice: &str) -> &'static str {
         "zh" => "简体中文",
         "en" => "English",
         _ => L("跟随系统", "Use system language"),
+    }
+}
+fn source_name(source: Source) -> &'static str {
+    match source {
+        Source::Site => L("官网", "Official website"),
+        Source::Github => "GitHub",
     }
 }
 fn theme_name(choice: &str) -> &'static str {
@@ -215,6 +220,7 @@ impl App {
                 L("自动检查更新", "Check for updates automatically"),
                 L("每次启动时检查，有新版本时在页面内提示。", "Checks at every start and shows a notice when there is a new version."),
                 self.update_check(), || app().set_update_check()).any(),
+            option(L("更新来源", "Update source"), source_name(self.update_source()), || app().update_sources()).any(),
             option(L("网络显示名", "Network name"), &name, || app().edit_network()).enabled(ready).any(),
             option(L("接收新邀请", "Receive new invites"), invites, || app().invites()).enabled(ready).any(),
             option(L("Linux 登录有效期", "Linux session length"), &days, || app().session_length())
@@ -281,6 +287,14 @@ impl App {
             }
         });
         self.open_sheet("theme", L("主题", "Theme"), body, vec![], App::close_sheet, None);
+    }
+    fn update_sources(&self) {
+        let items = Source::ALL.map(|s| (s, source_name(s).to_string()));
+        let body = stack(vec![
+            label(L("检查更新和下载安装包都使用这里的选择。", "Used to check for updates and to download them."), 14, Tint::Muted, false).gap(0, 12).any(),
+            self.picks(items.into(), &self.update_source(), 46, App::set_update_source).any(),
+        ]);
+        self.open_sheet("update", L("更新来源", "Update source"), body, vec![], App::close_sheet, None);
     }
     fn edit_network(&self) {
         let name = self.get(|s| s.preferences.as_ref().map(|p| p.name.clone())).unwrap_or_default();

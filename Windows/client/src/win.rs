@@ -40,7 +40,7 @@ impl Ui {
         Ui(Arc::new((Mutex::new(Some(Vec::new())), AtomicIsize::new(0))))
     }
     pub fn post(&self, f: impl FnOnce(&mut App) + Send + 'static) {
-        if let Some(q) = crate::api::lock(&self.0 .0).as_mut() {
+        if let Some(q) = crate::sys::lock(&self.0 .0).as_mut() {
             q.push(Box::new(f));
         }
         let window = self.0 .1.load(Relaxed);
@@ -57,11 +57,11 @@ impl Ui {
         rx.recv().ok()
     }
     pub fn take(&self) -> Vec<Job> {
-        crate::api::lock(&self.0 .0).as_mut().map(std::mem::take).unwrap_or_default()
+        crate::sys::lock(&self.0 .0).as_mut().map(std::mem::take).unwrap_or_default()
     }
     /// Drops everything waiting, so that no thread waits for an answer.
     pub fn end(&self) {
-        *crate::api::lock(&self.0 .0) = None;
+        *crate::sys::lock(&self.0 .0) = None;
     }
 }
 

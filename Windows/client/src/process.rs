@@ -55,6 +55,11 @@ pub fn stamp(process: HANDLE) -> io::Result<u64> {
     }
     Ok((t[0].dwHighDateTime as u64) << 32 | t[0].dwLowDateTime as u64)
 }
+/// Whether this process has more rights than the desktop of the same user.
+#[allow(dead_code)]
+pub fn raised() -> bool {
+    token_info(None, TokenElevationType, 4).is_ok_and(|v| v[0] as u32 as i32 == TokenElevationTypeFull)
+}
 pub fn session(id: u32) -> Option<u32> {
     let mut out = 0;
     // SAFETY: out is writable.

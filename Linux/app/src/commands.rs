@@ -12,6 +12,7 @@ use crate::{
     text::{self, L},
 };
 use hahascale_core::pair::Pair as Sealed;
+use hahascale_serve::release::{self, Source};
 use serde_json::{json, Map, Value};
 use std::{
     env, fs,
@@ -26,8 +27,7 @@ use std::{
 
 const UNIT: &str = "hahascaled.service";
 /// Known from Tailscale, and refused by name so that no script believes it worked.
-const UNSUPPORTED: [&str; 3] = ["appc-routes", "cert", "lock"];
-const REFUSED: [&str; 3] = ["advertise-connector", "login-server", "relay-server-port"];
+const REFUSED: [&str; 2] = ["login-server", "relay-server-port"];
 
 pub(crate) fn stop(message: impl AsRef<str>) -> ! {
     eprintln!("{}", message.as_ref());
@@ -76,6 +76,7 @@ const SETTINGS: &[Opt] = &[
     Opt("accept-dns", "", Switch, "让本机能用设备名访问其他设备，默认开启", "reach other devices by name on this computer, on by default"),
     Opt("accept-routes", "", Switch, "使用其他设备共享的子网，默认关闭", "use the subnets that other devices share, off by default"),
     Opt("advertise-routes", "", Text("网段", "SUBNETS"), "把本机所在的内网共享给其他设备，用逗号分隔，例如 192.168.1.0/24。需在用户中心批准，留空停止", "share local subnets with the other devices, separated by commas, for example 192.168.1.0/24. Approve them in the user center. Empty stops it"),
+    Opt("advertise-connector", "", Text("域名", "DOMAINS"), "让其他设备经本机访问这些网站，用逗号分隔，例如 example.com。对方需开启 --accept-routes，留空停止", "let the other devices reach these sites through this one, separated by commas, for example example.com. They need --accept-routes. Empty stops it"),
     Opt("snat-subnet-routes", "", Switch, "访问共享的子网时显示为本机的地址，默认开启", "hide the devices behind this one in a shared subnet, on by default"),
     Opt("stateful-filtering", "", Switch, "共享的子网里的电脑不能主动连接其他设备，默认开启", "computers in a shared subnet cannot begin connections to the devices, on by default"),
     Opt("netfilter-mode", "", One(&["on", "nodivert", "off"]), "防火墙规则：on 自动管理，nodivert 只建立规则链、由你自己引用，off 完全不碰", "firewall rules: on manages them, nodivert only makes the chains for your own rules to use, off leaves the firewall alone"),
@@ -120,12 +121,14 @@ pub(crate) const ENTRIES: &[Entry] = &[
         options: &[&[Opt("4", "", Kind::Flag, "只显示 IPv4", "IPv4 only"), Opt("6", "", Kind::Flag, "只显示 IPv6", "IPv6 only"),
             Opt("1", "", Kind::Flag, "只显示一个", "one address only"),
             Opt("assert", "", Text("IP", "IP"), "与此 IP 不同时返回错误", "fail unless this is the address")]], words: &[] },
-    Entry { name: "exit-node", zh: "列出可用的出口节点", en: "list the available exit nodes", items: ("[list | suggest]", "[list | suggest]"), count: (0, 1), options: &[], words: &["list", "suggest"] },
+    Entry { name: "exit-node", zh: "列出可用的出口节点", en: "list the available exit nodes", items: ("[list | suggest]", "[list | suggest]"), count: (0, 1),
+        options: &[&[Opt("filter", "", Text("文字", "TEXT"), "list：只列出名称、地址或系统含有这些文字的设备", "list: only devices with this text in the name, address or system")]], words: &["list", "suggest"] },
     Entry { name: "whois", zh: "查看一个私网 IP 属于谁", en: "show who a private IP belongs to", items: ("IP", "IP"), count: (1, 1), options: &[JSON], words: &[] },
     Entry { name: "trust", zh: "设备的加密密钥变化后，核对安全码并重新信任", en: "after the encryption key of a device changed, compare the safety code and trust it again", items: ("设备", "DEVICE"), count: (1, 1),
         options: &[&[Opt("yes", "", Kind::Flag, "不再询问", "do not ask")]], words: &[] },
     Entry { name: "netcheck", zh: "检查本机网络", en: "check the network of this computer", items: NONE, count: (0, 0),
-        options: &[&[Opt("format", "", One(&["json"]), "输出 JSON", "print JSON")]], words: &[] },
+        options: &[&[Opt("format", "", One(&["json"]), "输出 JSON", "print JSON"),
+            Opt("every", "", Text("时长", "DURATION"), "每隔这段时间再检查一次，例如 30s，按 Ctrl+C 停止", "check again after this time, for example 30s, until Ctrl+C")]], words: &[] },
     Entry { name: "file", zh: "向设备直接发文件，或用配对码互传", en: "send files to a device, or with a pairing code",
         items: ("cp 文件… [设备:|配对码:] | get [配对码] 目录", "cp FILE… [DEVICE:|CODE:] | get [CODE] FOLDER"), count: (1, usize::MAX),
         options: &[&[Opt("targets", "", Kind::Flag, "cp：列出可接收的设备", "cp: list the devices that can receive"),
@@ -135,9 +138,12 @@ pub(crate) const ENTRIES: &[Entry] = &[
             Opt("loop", "", Kind::Flag, "get：不断接收，按 Ctrl+C 停止", "get: keep receiving until Ctrl+C"),
             Opt("conflict", "", One(&["skip", "overwrite", "rename"]), "接收时同名文件的处理，默认跳过", "for existing files when receiving, skip by default")]], words: &["cp", "get"] },
     Entry { name: "version", zh: "显示版本", en: "print the version", items: NONE, count: (0, 0),
-        options: &[JSON, &[Opt("daemon", "", Kind::Flag, "同时显示后台服务的版本", "include the background service")]], words: &[] },
-    Entry { name: "update", zh: "更新 hahascale", en: "update hahascale", items: NONE, count: (0, 0),
-        options: &[&[Opt("dry-run", "", Kind::Flag, "只检查，不更新", "check only"), Opt("yes", "", Kind::Flag, "不再询问", "do not ask")]], words: &[] },
+        options: &[JSON, &[Opt("daemon", "", Kind::Flag, "同时显示后台服务的版本", "include the background service"),
+            Opt("upstream", "", Kind::Flag, "同时显示最新版本", "include the newest version")]], words: &[] },
+    Entry { name: "update", zh: "更新 hahascale，或换成指定的版本", en: "update hahascale, or change to a given version", items: NONE, count: (0, 0),
+        options: &[&[Opt("version", "", Text("版本", "VERSION"), "安装这个版本，例如 2.3.0，可以是旧版", "install this version, for example 2.3.0, also an older one"),
+            Opt("source", "", One(&["site", "github"]), "下载来源：官网或 GitHub，默认官网", "where to download: the official website or GitHub, by default the website"),
+            Opt("dry-run", "", Kind::Flag, "只检查，不更新", "check only"), Opt("yes", "", Kind::Flag, "不再询问", "do not ask")]], words: &[] },
     Entry { name: "service", zh: "在前台运行后台服务，供启动管理器使用", en: "run the service in the foreground, for init systems", items: NONE, count: (0, 0),
         options: &[&[Opt("enable", "", Kind::Flag, "在后台启动，并允许当前用户操作", "start it in the background and let the current user control it")]], words: &[] },
     Entry { name: "get", zh: "查看当前设置", en: "show the current settings", items: ("[设置]", "[SETTING]"), count: (0, 1),
@@ -153,9 +159,12 @@ pub(crate) const ENTRIES: &[Entry] = &[
             Opt("http", "", Text("端口", "PORT"), "其他设备访问的端口，默认 80", "the port for the other devices, 80 by default"),
             Opt("tcp", "", Text("端口", "PORT"), "原样转发 TCP，例如 --tcp=5432 5432", "forward plain TCP, for example --tcp=5432 5432"),
             Opt("set-path", "", Text("路径", "PATH"), "放在这个路径下，默认 /", "serve under this path, / by default"),
-            Opt("https", "", Text("端口", "PORT"), "用 HTTPS 提供，例如 --https=443。证书由本机生成，浏览器会提示", "serve with HTTPS, for example --https=443. This device makes the certificate, so a browser warns"),
+            Opt("https", "", Text("端口", "PORT"), "用 HTTPS 提供，例如 --https=443。证书由本机生成，浏览器会提示。用 hahascale cert 可申请受信任的证书", "serve with HTTPS, for example --https=443. This device makes the certificate, so a browser warns. hahascale cert gets one that browsers trust"),
             Opt("tls-terminated-tcp", "", Text("端口", "PORT"), "对外是 TLS，转给本机的是普通 TCP", "TLS on the outside, plain TCP to this computer"),
             Opt("yes", "", Kind::Flag, "不再询问", "do not ask")], JSON], words: &["status", "reset", "off"] },
+    Entry { name: "cert", zh: "为本机申请公开信任的 HTTPS 证书", en: "get a publicly trusted HTTPS certificate for this device", items: ("[名称 | off]", "[NAME | off]"), count: (0, 1),
+        options: &[&[Opt("cert-file", "", Text("文件", "FILE"), "证书保存到这个文件，- 表示输出", "write the certificate to this file, - prints it"),
+            Opt("key-file", "", Text("文件", "FILE"), "私钥保存到这个文件，- 表示输出", "write the private key to this file, - prints it")]], words: &["off"] },
     Entry { name: "funnel", zh: "给本机的一个端口一个公开地址，没有 hahascale 的人也能访问", en: "give a port of this computer a public address, for people without hahascale",
         items: ("[目标 | status | allow | deny | on 名称 | off 名称 | remove 名称 | rename 名称 新名称 | reset]", "[TARGET | status | allow | deny | on NAME | off NAME | remove NAME | rename NAME NEW | reset]"), count: (0, 3),
         options: &[&[Opt("bg", "", Kind::Flag, "在后台一直开放，重启后仍有效", "keep it after this command and after a restart"),
@@ -165,6 +174,12 @@ pub(crate) const ENTRIES: &[Entry] = &[
             Opt("yes", "", Kind::Flag, "不再询问", "do not ask")], JSON], words: &["status", "allow", "deny", "on", "off", "remove", "rename", "reset"] },
     Entry { name: "drive", zh: "把文件夹共享给同账号的设备，可在文件管理器中打开", en: "share folders with the devices of this account, for their file managers",
         items: ("[list | share 名称 路径 | rename 旧名称 新名称 | unshare 名称]", "[list | share NAME PATH | rename OLD NEW | unshare NAME]"), count: (0, 3), options: &[JSON], words: &["list", "share", "rename", "unshare"] },
+    Entry { name: "appc-routes", zh: "查看经其他设备访问的网站及其地址", en: "show the sites reached through other devices, with their addresses", items: NONE, count: (0, 0), options: &[JSON], words: &[] },
+    Entry { name: "lock", zh: "设备锁：只有你签过名的设备才能互访", en: "the lock: only devices that you signed can connect",
+        items: ("[status | init 密钥… | sign 设备 | add 密钥… | remove 密钥… | disable 解除密钥]", "[status | init KEY… | sign DEVICE | add KEY… | remove KEY… | disable SECRET]"), count: (0, 17),
+        options: &[JSON, &[Opt("yes", "", Kind::Flag, "不再询问", "do not ask")]], words: &["status", "init", "sign", "add", "remove", "disable"] },
+    Entry { name: "approve", zh: "查看并批准用户中心的请求", en: "look at and approve what the user center asks for", items: NONE, count: (0, 0),
+        options: &[&[Opt("yes", "", Kind::Flag, "全部批准，不再询问", "approve everything without a question"), Opt("deny", "", Kind::Flag, "全部拒绝", "refuse everything")]], words: &[] },
     Entry { name: "web", zh: "在本机浏览器中查看和控制 hahascale", en: "look at and control hahascale in a browser on this computer", items: NONE, count: (0, 0),
         options: &[&[Opt("listen", "", Text("地址", "ADDRESS"), "监听地址，默认 localhost:8088", "where to listen, localhost:8088 by default"),
             Opt("readonly", "", Kind::Flag, "只能查看", "only look")]], words: &[] },
@@ -173,8 +188,9 @@ pub(crate) const ENTRIES: &[Entry] = &[
     Entry { name: "metrics", zh: "输出连接和流量统计", en: "print counters of the connection", items: ("[print | write 文件]", "[print | write FILE]"), count: (0, 2), options: &[], words: &["print", "write"] },
     Entry { name: "bugreport", zh: "在当前目录生成诊断报告，不会上传", en: "write a report to this folder. Nothing is uploaded", items: NONE, count: (0, 0), options: &[], words: &[] },
     Entry { name: "systray", zh: "启动托盘图标", en: "start the tray icon", items: NONE, count: (0, 0), options: &[], words: &[] },
-    Entry { name: "configure", zh: "设置托盘图标随桌面启动", en: "start the tray icon with the desktop", items: ("systray", "systray"), count: (1, 1),
-        options: &[&[Opt("enable-startup", "", Kind::Maybe(&["true", "false", "freedesktop", "systemd"]), "登录桌面后自动启动", "start with the desktop")]], words: &["systray"] },
+    Entry { name: "configure", zh: "设置托盘图标随桌面启动，或为 kubectl 写配置", en: "start the tray icon with the desktop, or write a configuration for kubectl", items: ("systray | kubeconfig 设备", "systray | kubeconfig DEVICE"), count: (1, 2),
+        options: &[&[Opt("from", "", Text("文件", "FILE"), "kubeconfig：从集群设备复制来的配置文件", "kubeconfig: the file that you copied from the device of the cluster"),
+            Opt("enable-startup", "", Kind::Maybe(&["true", "false", "freedesktop", "systemd"]), "登录桌面后自动启动", "start with the desktop")]], words: &["systray", "kubeconfig"] },
     Entry { name: "completion", zh: "输出命令补全脚本", en: "print a completion script", items: ("bash|zsh|fish|powershell", "bash|zsh|fish|powershell"), count: (1, 1), options: &[], words: &["bash", "zsh", "fish", "powershell"] },
     Entry { name: "licenses", zh: "查看第三方组件许可", en: "show the licenses of third-party components", items: NONE, count: (0, 0), options: &[], words: &[] },
 ];
@@ -572,6 +588,10 @@ fn settings(args: &Args) -> Map<String, Value> {
     if let Some(value) = args.text("advertise-routes") {
         more.insert("advertise-routes".into(), list(value).into());
     }
+    if let Some(value) = args.text("advertise-connector") {
+        let sites = hahascale_serve::apps::parse(value).unwrap_or_else(|e| stop(e));
+        more.insert("advertise-connector".into(), sites.into());
+    }
     if !more.is_empty() {
         request.insert("extra".into(), more.into());
     }
@@ -646,8 +666,10 @@ fn up(args: &Args, login: bool) -> bool {
         if more["netfilter-mode"].is_null() {
             more["netfilter-mode"] = "on".into();
         }
-        if more["advertise-routes"].is_null() {
-            more["advertise-routes"] = json!([]);
+        for name in ["advertise-routes", "advertise-connector"] {
+            if more[name].is_null() {
+                more[name] = json!([]);
+            }
         }
     }
     if let Some(limit) = args.text("timeout").and_then(extra::duration) {
@@ -828,6 +850,13 @@ fn whois(args: &Args) -> bool {
     }
     true
 }
+pub(crate) fn confirm(question: &str) -> bool {
+    print!("{question}");
+    let _ = io::stdout().flush();
+    let mut answer = String::new();
+    let _ = io::stdin().read_line(&mut answer);
+    matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")
+}
 fn trust(args: &Args) -> bool {
     let row = device(&ask("status"), &args.items[0]);
     if row["key_changed"] != true {
@@ -838,14 +867,8 @@ fn trust(args: &Args) -> bool {
     println!("{}{}", L("安全码  ", "Safety code  "), words(&row, "safety"));
     println!("{}", L("对方可能重装过系统或应用，也可能有人冒充。请通过电话等方式确认对方显示相同的安全码。",
         "The device may have been reinstalled, or someone may be impersonating it. Check, for example by phone, that it shows the same code."));
-    if !args.on("yes") {
-        print!("{}", L("安全码一致，信任新密钥？[y/N] ", "Are the codes the same? Trust the new key? [y/N] "));
-        let _ = io::stdout().flush();
-        let mut answer = String::new();
-        let _ = io::stdin().read_line(&mut answer);
-        if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
-            return false;
-        }
+    if !args.on("yes") && !confirm(L("安全码一致，信任新密钥？[y/N] ", "Are the codes the same? Trust the new key? [y/N] ")) {
+        return false;
     }
     talk(&open_service(false), json!({"do": "trust", "ip": row["ip"], "safety": row["safety"]}));
     println!("{}", L("已信任。", "Trusted."));
@@ -877,7 +900,13 @@ fn exit_nodes(args: &Args) -> bool {
             "No exit nodes found. Turn on the exit on another device. On Linux, use hahascale set --advertise-exit-node."));
         return true;
     }
-    for d in &rows {
+    let filter = args.text("filter").unwrap_or_default().to_lowercase();
+    let rows: Vec<_> = rows.iter().filter(|d| ["name", "ip", "os"].iter().any(|k| words(d, k).to_lowercase().contains(&filter))).collect();
+    if rows.is_empty() {
+        println!("{}", L("没有符合条件的出口节点。", "No exit node matches."));
+        return true;
+    }
+    for d in rows {
         let used = d["ip"] == now["ip"] && now["state"] == "on";
         device_line(d, if used { L("使用中", "in use") } else { path(d) });
     }
@@ -904,6 +933,25 @@ fn accounts(args: &Args) -> bool {
     true
 }
 fn netcheck(args: &Args) -> bool {
+    let Some(every) = args.text("every").map(|v| extra::duration(v).unwrap_or(Duration::from_secs(1))) else {
+        return check_network(args);
+    };
+    catch_interrupt();
+    loop {
+        let good = check_network(args);
+        let next = Instant::now() + every;
+        while Instant::now() < next && !interrupted() {
+            thread::sleep(Duration::from_millis(100));
+        }
+        if interrupted() {
+            return good;
+        }
+        if args.text("format").is_none() {
+            println!();
+        }
+    }
+}
+fn check_network(args: &Args) -> bool {
     let six = thread::spawn(|| api::reach(true));
     let (four, six) = (api::reach(false), six.join().unwrap_or(None));
     let reply = connect().ok().map(|link| talk(&link, json!({"do": "status"})));
@@ -929,8 +977,12 @@ fn netcheck(args: &Args) -> bool {
 }
 fn version(args: &Args) -> bool {
     let running = args.on("daemon").then(|| ask("status")["version"].take());
+    let latest = args.on("upstream").then(|| api::published(Source::Site, None).unwrap_or_else(|| no_answer()));
     if args.on("json") {
         let mut value = json!({ "version": VERSION });
+        if let Some(latest) = &latest {
+            value["upstream"] = latest.as_str().into();
+        }
         if let Some(running) = running {
             value["daemon"] = running;
         }
@@ -940,19 +992,32 @@ fn version(args: &Args) -> bool {
     } else {
         println!("{VERSION}");
     }
+    if let Some(latest) = latest.filter(|_| !args.on("json")) {
+        println!("{}{latest}", L("最新版本  ", "Newest  "));
+    }
     true
 }
 
+fn no_answer() -> ! {
+    stop(L("暂时无法检查更新，请检查网络。", "Could not check for updates. Check your connection."))
+}
 fn update(args: &Args) -> bool {
-    let Some(latest) = api::latest_release() else {
-        stop(L("暂时无法检查更新，请检查网络。", "Could not check for updates. Check your connection."));
-    };
-    let Some(latest) = latest else {
-        println!("{}{VERSION}", L("已是最新版本 ", "Up to date: "));
+    let source = args.text("source").map_or_else(Source::default, Source::parse);
+    let wanted = args.text("version").map(|v| v.trim_start_matches('v'));
+    if wanted.is_some_and(|v| release::numbers(v).is_none()) {
+        stop(L("版本号应为三个数字，例如 2.3.0。", "A version has three numbers, for example 2.3.0."));
+    }
+    let latest = api::published(source, wanted).unwrap_or_else(|| match wanted {
+        Some(v) => stop(say!("找不到版本 {}，或暂时无法连接。只有 2.2.0 起的版本可以指定。", "Version {} was not found, or there is no connection. Versions from 2.2.0 on are available.", v)),
+        None => no_answer(),
+    });
+    let (new, own) = (release::numbers(&latest), release::numbers(VERSION));
+    if new == own || wanted.is_none() && new < own {
+        println!("{}{VERSION}", if wanted.is_some() { L("已经是版本 ", "Already installed: ") } else { L("已是最新版本 ", "Up to date: ") });
         return true;
-    };
-    println!("{}{VERSION} → {latest}", L("可更新：", "Update: "));
-    let words = &api::release_words()[usize::from(!text::chinese())];
+    }
+    println!("{}{VERSION} → {latest}", if new < own { L("换回旧版：", "Older version: ") } else { L("可更新：", "Update: ") });
+    let words = if wanted.is_none() { api::release_words()[usize::from(!text::chinese())].clone() } else { String::new() };
     if !words.is_empty() {
         println!("{words}");
     }
@@ -966,18 +1031,14 @@ fn update(args: &Args) -> bool {
         if !io::stdin().is_terminal() {
             stop(L("请加 --yes 确认更新。", "Add --yes to confirm."));
         }
-        print!("{}", L("现在更新？[y/N] ", "Update now? [y/N] "));
-        let _ = io::stdout().flush();
-        let mut answer = String::new();
-        let _ = io::stdin().read_line(&mut answer);
-        if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+        if !confirm(L("现在更新？[y/N] ", "Update now? [y/N] ")) {
             return false;
         }
     }
     fn failed() -> ! {
         stop(L("下载失败，请检查网络后重试。", "Download failed. Check your connection and try again."))
     }
-    let script = api::install_script().unwrap_or_else(|| failed());
+    let script = api::install_script(source, &latest).unwrap_or_else(|| failed());
     // The update replaces the running program, so the shell takes over completely.
     let path = temporary(&env::temp_dir());
     let mut file = fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path).unwrap_or_else(|_| failed());
@@ -985,7 +1046,7 @@ fn update(args: &Args) -> bool {
     if file.write_all(&script).and_then(|()| file.rewind()).is_err() {
         failed();
     }
-    let _ = Command::new("/bin/sh").stdin(file).exec();
+    let _ = Command::new("/bin/sh").env("HAHASCALE_SOURCE", source.word()).stdin(file).exec();
     failed()
 }
 fn temporary(folder: &Path) -> PathBuf {
@@ -1288,14 +1349,11 @@ fn save(folder: &Path, name: &str, data: &mut dyn io::Read, conflict: &str) -> R
 
 // -- entry -------------------------------------------------------------------
 pub fn known(name: &str) -> bool {
-    ENTRIES.iter().any(|e| e.name == name) || UNSUPPORTED.contains(&name) || matches!(name, "help" | "-h" | "--help")
+    ENTRIES.iter().any(|e| e.name == name) || matches!(name, "help" | "-h" | "--help")
 }
 pub fn main(argv: &[String], engine: PathBuf) -> ExitCode {
     text::load(&text::data_folder());
     let name = argv[0].as_str();
-    if UNSUPPORTED.contains(&name) {
-        stop(say!("hahascale {}：暂不支持。用 hahascale help 查看可用命令。", "hahascale {} is not supported. See hahascale help.", name));
-    }
     let Some(entry) = ENTRIES.iter().find(|e| e.name == name) else {
         help(argv.get(1).and_then(|n| ENTRIES.iter().find(|e| e.name == n)));
         return ExitCode::SUCCESS;
@@ -1356,6 +1414,10 @@ pub fn main(argv: &[String], engine: PathBuf) -> ExitCode {
         "serve" => offers::serve(&args),
         "funnel" => offers::funnel(&args),
         "drive" => offers::drive(&args),
+        "cert" => offers::cert(&args),
+        "lock" => offers::lock(&args),
+        "approve" => offers::approve(&args),
+        "appc-routes" => offers::sites(&args),
         "web" => offers::web(&args),
         "dns" => offers::dns(&args),
         "syspolicy" => offers::policy(&args),
@@ -1396,6 +1458,7 @@ mod tests {
         assert_eq!(request(&["set", "--ssh", "--accept-dns=false", "--advertise-routes=10.0.0.0/24, 10.1.0.0/24"]),
             json!({"extra": {"ssh": true, "accept-dns": false, "advertise-routes": ["10.0.0.0/24", "10.1.0.0/24"]}}));
         assert_eq!(request(&["set", "--advertise-routes=", "--advertise-tags=tag:a", "--nickname="]), json!({"extra": {"advertise-routes": []}, "tags": ["tag:a"], "nickname": ""}));
+        assert_eq!(request(&["set", "--advertise-connector=Example.com, b.org"]), json!({"extra": {"advertise-connector": ["example.com", "b.org"]}}));
         assert!(good_tag("tag:Web-1") && !good_tag("tag:1") && !good_tag("web") && !good_tag("tag:") && !good_tag("tag:abcdefghijklmnopqrstu"));
     }
     #[test]
@@ -1418,7 +1481,6 @@ mod tests {
                      &["set", "--exit-node"], &["set", "--exit-node-protocol=ip"], &["set", "--advertise-exit-node=maybe"], &["file"]] {
             assert!(read(line).is_err(), "{line:?}");
         }
-        assert!(UNSUPPORTED.iter().all(|n| known(n) && ENTRIES.iter().all(|e| e.name != *n)));
     }
     #[test]
     fn public_addresses() {

@@ -8,7 +8,7 @@ mod cert;
 mod dial;
 mod password;
 
-use cert::{now, Store};
+pub use cert::{now, Ready, Store};
 pub use password::password_proof;
 use rustls::{pki_types::ServerName, ClientConfig, RootCertStore};
 use std::{
@@ -501,7 +501,7 @@ async fn packets(line: impl AsyncRead + AsyncWrite, here: UdpSocket) -> io::Resu
 }
 
 // -- certificates ------------------------------------------------------------
-fn base64(raw: &[u8]) -> String {
+pub fn base64(raw: &[u8]) -> String {
     const SET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for part in raw.chunks(3) {

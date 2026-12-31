@@ -17,8 +17,8 @@ MAIN = ROOT / "Android/app/src/main"
 SRC = MAIN / "java/link/haha/p2p"
 NATIVE = ROOT / "Native/Android"
 ABIS = {"arm64-v8a": (2, 183), "armeabi-v7a": (1, 40), "x86": (1, 3), "x86_64": (2, 62)}
-VERSION = "2.2.0"
-CODE = 2200
+VERSION = "2.3.0"
+CODE = 2300
 OFFICIAL = "link.haha.p2p.app"
 
 
@@ -79,7 +79,7 @@ def verify_payload(signed, app):
             raise RuntimeError("Missing third-party notices")
         if z.testzip() or not all(s in z.read("classes.dex") for s in
                                  [b"NativeMesh;", b"hahascale_net", b"MeshVpn;",
-                                  VERSION.encode(), b"/downloads.html#android",
+                                  VERSION.encode(), b"/downloads/",
                                   b"clientVersion", b"versionName", b"getPackageInfo"]):
             raise RuntimeError("Missing native entry point or release version")
         for abi, (size, arch) in ABIS.items():

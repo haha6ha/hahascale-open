@@ -3,7 +3,7 @@
 //! user decides so or the connection ends.
 use crate::{
     adapter::{self, Broker},
-    api::lock,
+    sys::lock,
     app::*,
     engine::{self, Choice, Command, Sink},
     exit::{Directory, Review, Selection, SharedDevice},
@@ -34,7 +34,7 @@ pub fn recovery_hint() -> &'static str {
         "Connected, but the adapter was not restored. Check permissions and drivers, then turn the adapter on again.",
     )
 }
-fn exit_unavailable() -> &'static str {
+pub fn exit_unavailable() -> &'static str {
     l(
         "当前系统可组网和提供出口。借用其他设备的出口需要 Windows 10 2004 或更高版本。",
         "This system can join the private network and offer an exit. Using another device as an exit needs Windows 10 version 2004 or later.",
@@ -48,7 +48,7 @@ impl App {
     pub fn keeping_exit(&self) -> bool {
         self.always_exit && self.chosen.is_some()
     }
-    fn providing(&self) -> bool {
+    pub fn providing(&self) -> bool {
         self.exit == Exit::Share || self.always_exit && self.chosen.as_ref().is_some_and(Selection::provider)
     }
     fn chosen_family(&self) -> u8 {
@@ -82,7 +82,7 @@ impl App {
         self.stale = true;
         self.dirty = true;
     }
-    fn wait_for_exit(&mut self) {
+    pub fn wait_for_exit(&mut self) {
         self.goal = Goal::Nothing;
         self.exit = Exit::Recover;
         self.awaiting = true;
@@ -179,13 +179,13 @@ impl App {
         self.always_exit = false;
         self.load_saved_exit = false;
     }
-    fn save_always_exit(&mut self) {
+    pub fn save_always_exit(&mut self) {
         if self.keeping_exit() && !self.store.save_exit(self.chosen.as_ref()) {
             self.store.save_exit(None);
             self.say(l("未能保存出口设置，仅在本次登录内重试。", "Could not save the exit. Retrying for this sign-in only."));
         }
     }
-    fn capture(&self, ip: &str) -> Option<Selection> {
+    pub fn capture(&self, ip: &str) -> Option<Selection> {
         let binding = self.session.as_ref()?.binding()?;
         Selection::capture(&self.my_ip, ip, &self.devices, &self.directory, &binding, &self.shared)
     }
@@ -291,11 +291,7 @@ impl App {
             return;
         }
         self.discovered = Instant::now();
-        let own: Vec<_> = self.devices.iter().filter(|d| !d.blocked && d.ip != self.my_ip).take(63).map(|d| d.ip.clone()).collect();
-        let exits = self.directory.exit_count();
-        if !own.is_empty() || exits > 0 {
-            self.send(Command::Discover(own));
-        }
+        let exits = self.discover_all();
         self.win.after("search", Duration::from_millis(3500 + 12 * exits as u64), move |a| {
             if a.visit == visit {
                 a.searching = false;
@@ -303,11 +299,21 @@ impl App {
             }
         });
     }
+    /// Asks every device. The number of exits of other accounts among them.
+    pub fn discover_all(&mut self) -> usize {
+        let own: Vec<_> = self.devices.iter().filter(|d| !d.blocked && d.ip != self.my_ip).take(63).map(|d| d.ip.clone()).collect();
+        let exits = self.directory.exit_count();
+        if !own.is_empty() || exits > 0 {
+            self.send(Command::Discover(own));
+        }
+        exits
+    }
     /// An exit answered.
     pub fn offered(&mut self, p: u16) {
         if !self.may_use_exit(p) {
             return;
         }
+        self.hooks.offered(p);
         if self.page() == "exit" && !self.offers.contains(&p) {
             self.offers.push(p);
             self.searching = false;
@@ -422,6 +428,12 @@ impl App {
             self.choose_exit();
             return self.say(l("列表已过期，已重新查找，请再次选择。", "List expired. Choose a device again."));
         }
+        if self.set_exit(to, expected, keep) {
+            self.home();
+        }
+    }
+    /// The checked part of a choice. False when the tunnel did not take it.
+    pub fn set_exit(&mut self, to: Goal, expected: Option<Selection>, keep: bool) -> bool {
         if to == Goal::None {
             self.clear_always_exit();
             self.reset_choice();
@@ -436,7 +448,7 @@ impl App {
             _ => Choice::None,
         };
         if !self.send(Command::Exit(command, selection.as_ref().map_or(0, |s| s.family))) {
-            return;
+            return false;
         }
         if to != Goal::None {
             if keep { self.always_exit = true } else { self.clear_always_exit() }
@@ -445,8 +457,9 @@ impl App {
         self.awaiting = false;
         self.goal = to;
         self.exit = Exit::Pending;
-        self.home();
+        self.exit_state();
         self.save_always_exit();
+        true
     }
 
     // ---- answers of the engine ----
@@ -621,7 +634,7 @@ impl App {
             },
         );
     }
-    fn adapter_on(&mut self, remember: bool) {
+    pub fn adapter_on(&mut self, remember: bool) {
         self.changing = true;
         self.dirty = true;
         let (tag, net, owner) = (self.tag(), self.net.clone(), self.win.window as isize);
@@ -668,7 +681,7 @@ impl App {
             })
         });
     }
-    fn adapter_off(&mut self) {
+    pub fn adapter_off(&mut self) {
         self.changing = true;
         self.dirty = true;
         let (tag, net) = (self.tag(), self.net.clone());
@@ -836,6 +849,9 @@ fn open_adapter(ui: &Ui, tag: &Tag, pipe: Option<Pipe>) -> Option<io::Result<boo
         adapter.broker.close();
         return Some(Err(e));
     }
+    // The adapter is new, so that it has no names or subnets yet.
+    let setup = ui.call(|a| a.network.setup())?;
+    let wired = adapter.broker.setup(&setup).is_ok();
     let (t, mine) = (tag.clone(), adapter.clone());
     let kept = ui.call(move |a| {
         if !a.still(&t) || !mine.broker.available() {
@@ -843,6 +859,7 @@ fn open_adapter(ui: &Ui, tag: &Tag, pipe: Option<Pipe>) -> Option<io::Result<boo
         }
         let broker = mine.broker.clone();
         let sink: Sink = Arc::new(move |p| broker.write(p));
+        a.network.wired(mine.id, setup, wired);
         a.tun = Some(mine);
         a.dirty = true;
         a.send(Command::Adapter(Some(sink)))

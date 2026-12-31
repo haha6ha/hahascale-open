@@ -1,10 +1,11 @@
 //! The commands for what this computer offers: serve, drive, web, and the names and policy.
 use crate::{
     api::SITE,
-    commands::{ask, caller, catch_interrupt, interrupted, open_service, print_json, stop, talk, talk_until, words, Args},
+    commands::{ask, caller, catch_interrupt, confirm, interrupted, open_service, print_json, stop, talk, talk_until, words, Args},
     extras, funnel as public, http, names, panel, say, serve as shared,
     text::{self, L},
 };
+use hahascale_serve::{apps, cert as public_cert, lock as locks};
 use serde_json::{json, Value};
 use std::{
     io::Write,
@@ -31,6 +32,10 @@ fn show_serve(reply: &Value, json: bool) {
     let ip = Some(words(reply, "ip")).filter(|ip| !ip.is_empty()).unwrap_or(L("本机IP", "THIS-DEVICE"));
     print!("{}", shared::describe(&all, ip));
     let certificate = &reply["extra"]["certificate"];
+    let name = words(&reply["extra"], "cert");
+    if !name.is_empty() && certificate["sha256"].is_string() {
+        println!("{}", say!("用 https://{} 访问时，证书受浏览器信任。", "Under https://{} browsers trust the certificate.", name));
+    }
     if certificate["sha256"].is_string() {
         println!("{}\n  SHA-256 {}", L("HTTPS 使用本机自己生成的证书，浏览器会先提示不安全。继续前可核对指纹：",
             "HTTPS uses a certificate that this device made itself, so a browser warns first. Compare the fingerprint before you continue:"), words(certificate, "sha256"));
@@ -262,6 +267,125 @@ pub(crate) fn drive(args: &Args) -> bool {
     true
 }
 
+/// The answer to the user center, on this computer only.
+pub(crate) fn approve(args: &Args) -> bool {
+    let all = ask("status")["extra"]["remote"].as_array().cloned().unwrap_or_default();
+    if all.is_empty() {
+        println!("{}", L("没有待批准的请求。", "Nothing is waiting."));
+        return true;
+    }
+    println!("{}", L("用户中心请求在本机开启：", "The user center asks this computer for:"));
+    for row in &all {
+        println!("  {}", words(row, "name"));
+        row["adds"].as_array().into_iter().flatten().for_each(|v| println!("    {}", v.as_str().unwrap_or_default()));
+    }
+    if text::uid() != 0 {
+        stop(L("批准需要 sudo hahascale approve。", "To answer, run sudo hahascale approve."));
+    }
+    let yes = !args.on("deny") && (args.on("yes") || confirm(L("只批准你自己刚才提出的请求。全部批准？[y/N] ", "Approve only what you asked for yourself. Approve all of it? [y/N] ")));
+    if !yes && !args.on("deny") {
+        println!("{}", L("没有批准，请求仍在等待。拒绝请运行 sudo hahascale approve --deny。", "Not approved. The request still waits. To refuse it, run sudo hahascale approve --deny."));
+        return false;
+    }
+    talk(&open_service(false), json!({"do": "approve", "requests": all, "yes": yes, "owner": caller()}));
+    println!("{}", if yes { L("已批准。", "Approved.") } else { L("已拒绝。", "Refused.") });
+    true
+}
+pub(crate) fn sites(args: &Args) -> bool {
+    let all = ask("status")["extra"]["apps"].take();
+    if args.on("json") {
+        print_json(&all);
+        return true;
+    }
+    let list = |key: &str| all[key].as_array().cloned().unwrap_or_default();
+    print!("{}", apps::describe(&list("own"), &list("used")));
+    true
+}
+pub(crate) fn lock(args: &Args) -> bool {
+    let action = args.item(0).unwrap_or("status");
+    let rest = args.items.get(1..).unwrap_or_default();
+    let act = match (action, rest) {
+        ("status", []) => json!({ "do": action }),
+        ("init", _) | ("add" | "remove", [_, ..]) => json!({"do": action, "keys": rest}),
+        ("sign", [one]) => json!({"do": action, "target": one}),
+        ("disable", [one]) => json!({"do": action, "secret": one}),
+        _ => stop(L("用法：hahascale lock [status | init 密钥… | sign 设备 | add 密钥… | remove 密钥… | disable 解除密钥]", "Usage: hahascale lock [status | init KEY… | sign DEVICE | add KEY… | remove KEY… | disable SECRET]")),
+    };
+    let send = |mut act: Value, key: &str| {
+        if !key.is_empty() {
+            act["key"] = key.into();
+        }
+        talk(&open_service(false), json!({"do": "lock", "act": act}))["lock"].take()
+    };
+    let mut key = String::new();
+    if action == "init" && !args.on("yes") {
+        print!("{}", locks::describe(&send(json!({"do": "status"}), "")));
+        println!("{}", L("\n开启后，只有签过名的设备能互访。上面的设备会全部签名，请先核对。旧版客户端不会执行设备锁。",
+            "\nWith the lock, only signed devices can connect. All devices above will be signed, so look at them first. Older clients do not enforce the lock."));
+        if !confirm(L("开启设备锁？[y/N] ", "Turn the lock on? [y/N] ")) {
+            return false;
+        }
+    }
+    if action == "sign" && !args.on("yes") {
+        let status = send(json!({"do": "status"}), "");
+        let target = rest[0].to_lowercase();
+        let found: Vec<_> = status["devices"].as_array().into_iter().flatten().filter(|d| ["id", "ip", "name"].iter().any(|k| words(d, k).to_lowercase() == target)).collect();
+        if let [d] = found[..] {
+            key = words(d, "key").into();
+            println!("{}  {}\n{}{}", words(d, "name"), words(d, "ip"), L("密钥  ", "Key  "), locks::short(&key));
+            println!("{}", L("请在那台设备上运行 hahascale lock 或查看它的设备锁信息，确认密钥相同。", "On that device, run hahascale lock and check that it shows the same key."));
+            if !confirm(L("密钥一致，允许这台设备？[y/N] ", "Are the keys the same? Allow this device? [y/N] ")) {
+                return false;
+            }
+        }
+    }
+    let status = send(act, &key);
+    if args.on("json") {
+        print_json(&status);
+    } else {
+        print!("{}", locks::describe(&status));
+    }
+    true
+}
+pub(crate) fn cert(args: &Args) -> bool {
+    if args.item(0) == Some("off") {
+        talk(&open_service(false), json!({"do": "cert", "name": ""}));
+        println!("{}", L("已释放证书名称。已经签发的证书在到期前仍然有效。", "The name is given back. A certificate that was issued stays valid until it ends."));
+        return true;
+    }
+    let old = talk(&open_service(false), json!({"do": "cert", "look": true}))["name"].take();
+    if args.item(0).is_none() && old.is_null() {
+        stop(L("还没有证书名称。例如 hahascale cert nas。", "There is no name yet. Try hahascale cert nas."));
+    }
+    let zone = crate::api::HOST;
+    let wanted = args.item(0).map(|n| n.to_lowercase()).map(|n| public_cert::label(&n, zone).map(Into::into).unwrap_or(n));
+    let full = wanted.as_ref().map(|n| format!("{n}.{zone}"));
+    let mut request = json!({ "do": "cert" });
+    if let (Some(label), Some(full)) = (&wanted, &full) {
+        if old != full.as_str() {
+            eprintln!("{}", public_cert::warning(full));
+            request["name"] = label.as_str().into();
+        }
+    }
+    eprintln!("{}", L("正在申请证书，第一次需要几分钟…", "Getting the certificate. The first time takes a few minutes…"));
+    let reply = talk(&open_service(false), request);
+    let name = words(&reply, "name");
+    for (option, end, key) in [("cert-file", "crt", "certificate"), ("key-file", "key", "key")] {
+        let file = args.text(option).map_or_else(|| format!("{name}.{end}"), Into::into);
+        if file == "-" {
+            print!("{}", words(&reply, key));
+            continue;
+        }
+        let path = std::path::absolute(&file).unwrap_or_else(|e| stop(format!("{file}: {e}")));
+        let (Some(folder), Some(short)) = (path.parent(), path.file_name()) else { stop(file) };
+        if !text::write(folder, &short.to_string_lossy(), Some(words(&reply, key))) {
+            stop(say!("无法写入 {}", "Could not write {}", path.display()));
+        }
+        eprintln!("{}{}", L("已保存 ", "Saved "), path.display());
+    }
+    true
+}
+
 pub(crate) fn web(args: &Args) -> bool {
     let listen = args.text("listen").unwrap_or("localhost:8088");
     let listen = if listen.starts_with(':') { format!("localhost{listen}") } else { listen.into() };
@@ -298,7 +422,8 @@ pub(crate) fn dns(args: &Args) -> bool {
             println!("{}{}", L("设备名解析  ", "Device names  "), if more["accept-dns"] == true { L("已开启", "on") } else { L("已关闭。运行 hahascale set --accept-dns 开启", "off. Run hahascale set --accept-dns") });
             println!("{}{}", L("系统 DNS    ", "System DNS    "), servers.join(", "));
             for row in more["names"].as_array().into_iter().flatten() {
-                println!("  {:<22}  {}.{}", words(row, "ip"), words(row, "name"), names::DOMAIN);
+                let name = words(row, "name");
+                println!("  {:<22}  {name}{}", words(row, "ip"), if name.contains('.') { String::new() } else { format!(".{}", names::DOMAIN) });
             }
             println!("{}", L("名称取自设备名，空格和符号变成减号，中文名可以直接使用。重名的设备没有名称，可用 hahascale set --hostname 改名。",
                 "Names come from the device names, with hyphens for spaces and symbols. Devices with the same name have none. Rename them with hahascale set --hostname."));
@@ -376,6 +501,19 @@ pub(crate) fn show_status(more: &Value) {
     }
     for (_, text) in more["problems"].as_object().into_iter().flatten() {
         println!("{}", text.as_str().unwrap_or_default());
+    }
+    let sites = more["apps"]["own"].as_array().map_or(0, Vec::len) + more["apps"]["used"].as_array().map_or(0, Vec::len);
+    if sites > 0 {
+        println!("{}", say!("应用连接器  {} 个网站，见 hahascale appc-routes", "Sites     {} through a connector. See hahascale appc-routes", sites));
+    }
+    if !words(more, "cert").is_empty() {
+        println!("{}https://{}", L("证书名称  ", "Name      "), words(more, "cert"));
+    }
+    for d in list("unsigned") {
+        println!("{}", say!("新设备 {} 还没有签名，不能互访。核对后运行 sudo hahascale lock sign {}", "The new device {} is not signed and cannot connect. To allow it, run sudo hahascale lock sign {}", words(&d, "name"), words(&d, "ip")));
+    }
+    for row in list("remote") {
+        println!("{}", say!("用户中心请求开启 {}。查看并决定：sudo hahascale approve", "The user center asks for {}. To look and decide: sudo hahascale approve", words(&row, "name")));
     }
     if let Some(version) = more["update"].as_str() {
         println!("{}", say!("有新版本 {}，运行 sudo hahascale update 更新。", "Version {} is available. Run sudo hahascale update.", version));

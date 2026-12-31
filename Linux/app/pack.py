@@ -238,7 +238,10 @@ def main():
         for arch in ARCHES:
             build(work, dest, arch, program(arch, crates), icon)
         sums = "".join(f"{digest(p.read_bytes())}  {p.name}\n" for p in sorted(dest.iterdir()))
-        (dest / "install.sh").write_bytes(text("get.sh").decode().replace("@VERSION@", V).replace("@SUMS@", sums.strip()).encode())
+        script = text("get.sh").decode().replace("@VERSION@", V).replace("@SUMS@", sums.strip()).encode()
+        # The second stays online for "hahascale update --version".
+        for name in ("install.sh", f"install-{V}.sh"):
+            (dest / name).write_bytes(script)
         (dest / "INSTALL.md").write_bytes(text("INSTALL.md"))
         (dest / "SHA256SUMS.txt").write_bytes("".join(f"{digest(p.read_bytes())}  {p.name}\n" for p in sorted(dest.iterdir())).encode())
         shutil.rmtree(OUT, ignore_errors=True)

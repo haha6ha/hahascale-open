@@ -5,16 +5,28 @@ use crate::{
     address,
     choice::{self, Choice, Target},
     device::{Tun, Wake},
+    offers::{Offers, Order},
 };
 use hahascale_core::{mesh_echo6, mesh_peer, transport::valid_inner, MTU};
 use hahascale_links::{Agent, Options};
-use hahascale_runtime::{echo, grants::Directory, hex, hosted::Channel, now, slot, Identity, Runtime};
+use hahascale_runtime::{
+    doors::Serve,
+    echo,
+    grants::Directory,
+    hex,
+    hosted::Channel,
+    names::Names,
+    now, slot,
+    subnet::{local_traffic, Net, Upstream},
+    Identity, Runtime,
+};
+use hahascale_serve::station::Signed;
 use std::{
     collections::{BTreeMap, VecDeque},
     fmt::Write,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::{Condvar, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -72,8 +84,14 @@ impl Test {
     }
 }
 
-struct Core {
+pub struct Core {
     closed: bool,
+    offers: Option<Offers>,
+    /// Requests to the server, and the one that the service works on.
+    pub orders: VecDeque<Order>,
+    ordered: Option<Order>,
+    /// The own devices, for shared ports and subnets, and when the server named them.
+    own: (Vec<u16>, u64),
     /// Numbers the connection, so a late thread cannot touch the next one.
     serial: i32,
     link: Link,
@@ -94,6 +112,10 @@ struct Core {
     /// The interface must be built again for this connection.
     stale: bool,
     share: bool,
+    /// Refuse connections that other devices start.
+    shields: bool,
+    /// Answers for device names, and where all other questions go.
+    names: Option<(Names, Option<IpAddr>)>,
     scope: String,
     device: String,
     selected: i32,
@@ -126,6 +148,27 @@ struct Core {
 }
 
 impl Core {
+    pub fn connected(&self) -> bool {
+        self.started && !self.closed
+    }
+    /// The ports that this phone answers itself.
+    pub fn set_doors(&mut self, (ports, serve): (Vec<u16>, Serve)) {
+        if let Ok(rt) = self.rt() {
+            rt.set_doors(&ports, serve);
+        }
+    }
+    pub fn set_own(&mut self, own: Vec<u16>) {
+        self.own = (own, now());
+        let Self { link, own, .. } = self;
+        if let Link::Live(rt) = link {
+            rt.set_own(&own.0, own.1);
+        }
+    }
+    pub fn lock_devices(&mut self, signed: Signed) {
+        if let Ok(rt) = self.rt() {
+            rt.lock(signed);
+        }
+    }
     fn rt(&mut self) -> io::Result<&mut Runtime> {
         match &mut self.link {
             Link::Live(rt) => Ok(rt),
@@ -232,7 +275,14 @@ impl Core {
         let own = i32::from(self.slot);
         let first = self.device.is_empty();
         let same = self.device == *device;
-        self.rt()?;
+        let shields = self.shields;
+        self.rt()?.set_shields(shields);
+        // Before the first packet of another device.
+        if let Some(offers) = self.offers.clone() {
+            offers.fresh();
+            self.lock_devices(offers.signed());
+            self.set_doors(offers.doors());
+        }
         self.device = (*device).to_owned();
         self.scope = (*scope).to_owned();
         if !first {
@@ -271,6 +321,10 @@ impl Core {
         }
         self.link = Link::None;
         self.links = None;
+        self.own.0.clear();
+        // Whoever waits for an answer hears that there is none.
+        self.orders.clear();
+        self.ordered = None;
         self.keys.clear();
         self.greeted = false;
         self.started = false;
@@ -320,7 +374,21 @@ impl Core {
         self.full = *full == "1";
         self.tun_family = number(family)?;
         self.stale = false;
+        self.resolve();
         Ok(String::new())
+    }
+    /// With an exit in use, no question may leave beside it.
+    fn resolve(&mut self) {
+        let names = self.names.clone();
+        let full = self.full;
+        if let Ok(rt) = self.rt() {
+            let upstream = match &names {
+                Some(_) if full => Upstream::Exit(Ipv4Addr::new(223, 5, 5, 5)),
+                Some((_, Some(server))) => Upstream::Server(*server),
+                _ => Upstream::None,
+            };
+            rt.set_names(names.map(|n| n.0), upstream);
+        }
     }
 
     fn step(&mut self) -> io::Result<()> {
@@ -376,9 +444,12 @@ impl Core {
         let family = self.family();
         let update = self.auth.refresh(at, wall());
         let changed = target != self.applied;
+        let known = if update.is_some() { self.own.clone() } else { Default::default() };
         let rt = self.rt()?;
         if let Some((own, guests)) = update {
             rt.update_authorized(&own, &guests);
+            let (own, at) = known;
+            rt.set_own(&own, at);
         }
         if changed {
             rt.provide_exit(false);
@@ -439,7 +510,9 @@ impl Core {
         let own = self.slot;
         for packet in self.rt()?.poll()? {
             let n = packet.len() as u64;
-            if mesh_peer(&packet, own, false).is_none() {
+            // The runtime has checked who may speak for a subnet.
+            if local_traffic(&packet, own, false) || self.rt()?.carries(&packet, false) {
+            } else if mesh_peer(&packet, own, false).is_none() {
                 // A public reply. The runtime has matched its token and flow.
                 if !self.full || self.applied != self.selected || !self.valid_choice() {
                     continue;
@@ -498,6 +571,8 @@ impl Core {
             let data = &packet[..n];
             // Only the authenticated control path may emit exit envelopes.
             if mesh_peer(data, self.slot, true).is_some()
+                || local_traffic(data, self.slot, true)
+                || self.rt()?.carries(data, true)
                 || self.full
                     && self.online
                     && self.applied > 0
@@ -568,7 +643,7 @@ impl Core {
             0
         } else if rt.provider_active() {
             1
-        } else if rt.users() > 0 || rt.searching() {
+        } else if rt.serving() || rt.searching() {
             10
         } else if testing {
             50
@@ -767,6 +842,55 @@ impl Core {
                 self.share = self.rt()?.set_direct_share(*on == "1");
                 flag(self.share)
             }
+            // It stays set for the connections of this run.
+            ("SHIELDS", [on]) => {
+                self.shields = *on == "1";
+                let shields = self.shields;
+                if let Ok(rt) = self.rt() {
+                    rt.set_shields(shields);
+                }
+                String::new()
+            }
+            // What this device shares, and `network@slot` behind other devices.
+            ("SUBNETS", [provide, via]) => {
+                let rows = |v: &str| -> Vec<String> { v.split(',').filter(|v| !v.is_empty()).map(Into::into).collect() };
+                let provide: Option<Vec<_>> = rows(provide).iter().map(|v| Net::parse(v)).collect();
+                let via: Option<Vec<_>> = rows(via)
+                    .iter()
+                    .map(|v| v.split_once('@').and_then(|(n, s)| Some((Net::parse(n)?, s.parse().ok()?))))
+                    .collect();
+                let (provide, via) = provide.zip(via).ok_or_else(bad)?;
+                self.rt()?.set_subnets(&provide, &via);
+                String::new()
+            }
+            // The server for other questions, then a name and its addresses in turn.
+            ("NAMES", ["0"]) => {
+                self.names = None;
+                self.resolve();
+                String::new()
+            }
+            ("NAMES", ["1", server, rows @ ..]) => {
+                let devices: Vec<_> = rows
+                    .chunks_exact(2)
+                    .map(|r| (r[0].to_owned(), r[1].split(',').filter_map(|v| v.parse().ok()).collect()))
+                    .collect();
+                let whole = self.offers.as_ref().map(Offers::names).unwrap_or_default();
+                self.names = Some((Names::new(&devices).with_whole(whole), server.parse().ok()));
+                self.resolve();
+                String::new()
+            }
+            // The answer to a CALL of directory(): "1" and JSON, or "0" and why not.
+            ("ANSWER", [link, good, text]) if number::<i32>(link)? == self.serial => {
+                let (_, to) = self.ordered.take().ok_or_else(bad)?;
+                let answer = if *good == "1" { serde_json::from_str(text).map_err(|e| e.to_string()) } else { Err((*text).to_owned()) };
+                let _ = to.try_send(answer);
+                String::new()
+            }
+            // The routes or the name server of the interface changed.
+            ("REBUILD", _) if self.started => {
+                self.stale = true;
+                String::new()
+            }
             ("SHARED", _) => flag(self.share && self.rt()?.available()),
             ("PATH", [peer]) => self.path(number(peer)?).into(),
             ("EXITPATH", [peer]) => self.exit_path(number(peer)?).into(),
@@ -856,8 +980,10 @@ impl Core {
                 self.failed = false;
                 self.ended = false;
                 self.auth = Directory::default();
+                let (own, at) = self.own.clone();
                 if let Ok(rt) = self.rt() {
                     rt.update_authorized(&[], &[]);
+                    rt.set_own(&own, at);
                 }
                 String::new()
             }
@@ -1002,16 +1128,20 @@ impl Core {
 }
 
 pub struct Engine {
-    core: Mutex<Core>,
+    core: Arc<Mutex<Core>>,
     wake: Wake,
     written: Condvar,
-    fetch: Condvar,
+    fetch: Arc<Condvar>,
 }
 impl Engine {
     pub fn new() -> io::Result<Self> {
         Ok(Self {
-            core: Mutex::new(Core {
+            core: Arc::new(Mutex::new(Core {
                 closed: false,
+                offers: None,
+                orders: VecDeque::new(),
+                ordered: None,
+                own: (Vec::new(), 0),
                 serial: 0,
                 link: Link::None,
                 links: None,
@@ -1028,6 +1158,8 @@ impl Engine {
                 tun_family: 0,
                 stale: false,
                 share: false,
+                shields: false,
+                names: None,
                 scope: String::new(),
                 device: String::new(),
                 selected: 0,
@@ -1054,10 +1186,10 @@ impl Engine {
                 report: String::new(),
                 next_report: 0,
                 next_tick: 0,
-            }),
+            })),
             wake: Wake::new()?,
             written: Condvar::new(),
-            fetch: Condvar::new(),
+            fetch: Arc::default(),
         })
     }
     fn lock(&self) -> MutexGuard<'_, Core> {
@@ -1071,6 +1203,8 @@ impl Engine {
     pub fn close(&self) {
         let mut core = self.lock();
         core.closed = true;
+        // It holds this engine as well.
+        core.offers = None;
         core.full = false;
         core.disconnect();
         drop(core);
@@ -1080,6 +1214,16 @@ impl Engine {
         let mut fields = line.split('\t');
         let op = fields.next()?;
         let args: Vec<_> = fields.collect();
+        // These may wait for the server, so the packets must not wait for them.
+        if let ("STATION", [folder, shared]) = (op, &args[..]) {
+            let offers = Offers::open(folder, shared, &self.core, &self.fetch);
+            self.lock().offers.clone_from(&offers);
+            return offers.map(|_| String::new());
+        }
+        let offers = self.lock().offers.clone();
+        if let Some(answer) = offers.and_then(|o| o.command(op, &args)) {
+            return answer;
+        }
         let mut core = self.lock();
         if core.closed {
             return None;
@@ -1175,13 +1319,19 @@ impl Engine {
         }
     }
     /// Blocks until a directory is due: `peers grants scan` as three digits.
-    /// A fourth one asks for the token of the public links instead.
+    /// A fourth one asks for the token of the public links instead. "CALL", a
+    /// path and a body ask for any other request, answered with ANSWER.
     pub fn directory(&self, serial: i32) -> Option<String> {
         let mut core = self.lock();
         let mut waited = None;
         loop {
             if core.closed || core.serial != serial || matches!(core.link, Link::None) {
                 return None;
+            }
+            if let Some(order) = core.orders.pop_front() {
+                let text = order.0.clone();
+                core.ordered = Some(order);
+                return Some(text);
             }
             if core.links.as_mut().is_some_and(Agent::due) {
                 return Some("0001".into());

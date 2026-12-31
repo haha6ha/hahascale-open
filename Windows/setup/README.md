@@ -19,6 +19,10 @@
 
 先校验并解压，再请求客户端退出，任一步失败都会还原。只删除内容与清单一致的文件，用户自己放入或改过的文件保留。注册项、快捷方式和安装目录与 1.9.16 及更早版本相同，可以直接更新。
 
+### PATH 和更新
+
+命令行程序安装在 `cli\hahascale.exe`。勾选「添加到 PATH」后，这个文件夹会加到当前用户的 PATH，不改动系统 PATH 和其中的其他内容。取消勾选或卸载时移除。带 `--update` 启动时直接安装，成功后自动关闭。
+
 ### 检查
 
 `cargo test` 在 `target` 下的临时目录完成安装、更新、修复、换回旧版、卸载和失败回滚。注册表和进程操作使用替身，不改动本机安装。`Setup.exe --verify` 只校验安装包，正常时退出码为 0。安装包没有 Authenticode 签名。
@@ -39,6 +43,10 @@ The installer consists of the program, the list of files, the compressed data an
 | Newer than the installer | Repair, Uninstall, Install older version |
 
 It verifies and extracts first and then asks the client to quit. If any step fails, everything is restored. It removes only files that still match the list, so files that the user added or changed stay. Registry entries, shortcuts and the folder are the same as in 1.9.16 and earlier, which can be updated directly.
+
+### PATH and updates
+
+The command line is installed as `cli\hahascale.exe`. Ticking "Add hahascale to PATH" adds this folder to the PATH of the current user and leaves the system PATH and all other entries alone. Clearing the box or uninstalling removes it. Started with `--update`, it installs at once and closes itself on success.
 
 ### Checks
 

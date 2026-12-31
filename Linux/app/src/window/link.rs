@@ -61,6 +61,8 @@ pub struct Peer {
 }
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Status {
+    pub version: String,
+    pub updating: bool,
     /// "none" without a service, then as in the service.
     pub state: String,
     pub user: String,
@@ -119,6 +121,8 @@ impl Status {
             (word(d, "ip"), peer)
         });
         Self {
+            version: word(v, "version"),
+            updating: flag(v, "updating"),
             state: word(v, "state"),
             user: word(v, "user"),
             ip: word(v, "ip"),

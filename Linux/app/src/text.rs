@@ -138,6 +138,7 @@ fn apply(value: &str) {
         _ => system_chinese(),
     };
     CHINESE.store(zh, Ordering::Relaxed);
+    hahascale_serve::text::speak_chinese(zh);
 }
 
 /// Exactly n characters of lowercase hexadecimal.

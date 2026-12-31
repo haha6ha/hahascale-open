@@ -12,6 +12,7 @@ use crate::{
     store::{Reconnect, Theme, DELAYS, SITE},
     ui::*,
 };
+use hahascale_serve::release::Source;
 use std::{rc::Rc, sync::Arc, time::Duration};
 
 /// Settings kept by the server, and how the open sheets were reached.
@@ -305,16 +306,37 @@ impl App {
     }
 
     fn set_update_check(&mut self) {
-        let on = !self.store.update_check();
+        if !self.keep_update_check(!self.store.update_check()) {
+            self.say(l("无法保存设置。", "Could not save the setting."));
+        }
+    }
+    fn update_sources(&mut self) {
+        self.preference("account-update", l("更新来源", "Update source"), None, |a| {
+            let mut all = vec![hint(l("检查更新和下载安装包都使用这里的选择。", "Used to check for updates and to download them.")).bottom(12.)];
+            all.extend(Source::ALL.map(|s| choice(source_name(s), s == a.store.update_source(), move |a| a.choose_source(s)).bottom(9.)));
+            col(all)
+        });
+    }
+    fn choose_source(&mut self, source: Source) {
+        if !self.store.save_update_source(source) {
+            return self.say(l("无法保存设置。", "Could not save the setting."));
+        }
+        self.release = None;
+        self.checked = None;
+        self.draw_settings();
+        self.check_release(false);
+    }
+    pub fn keep_update_check(&mut self, on: bool) -> bool {
         self.dirty = true;
         if !self.store.save_update_check(on) {
-            return self.say(l("无法保存设置。", "Could not save the setting."));
+            return false;
         }
         if on {
             self.check_release(false);
         } else {
             self.release = None;
         }
+        true
     }
 
     // ---- requests ----
@@ -696,6 +718,12 @@ impl App {
     }
 }
 
+fn source_name(source: Source) -> &'static str {
+    match source {
+        Source::Site => l("官网", "Official website"),
+        Source::Github => "GitHub",
+    }
+}
 pub fn loading() -> Node {
     text(l("读取中…", "Loading…"), 14., Tone::Muted)
 }
@@ -748,6 +776,7 @@ fn settings(a: &App) -> Node {
             true,
             App::set_update_check,
         ),
+        option(l("更新来源", "Update source"), source_name(a.store.update_source()), App::update_sources),
         option(l("网络显示名", "Network name"), name, App::edit_network).off(!ready),
         option(l("接收新邀请", "Receive new invites"), receive, App::invites).off(!ready),
         option(l("Windows 登录有效期", "Windows session length"), length, App::session_length).off(!ready || days == Some(0)),

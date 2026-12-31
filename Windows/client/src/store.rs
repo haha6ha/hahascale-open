@@ -1,7 +1,8 @@
 //! Files in %LOCALAPPDATA%\P2PLink, in the formats used since the first
 //! desktop release. Anything secret is protected by Windows for this user.
-use crate::{exit::{is_binding, is_id, Selection}, sys};
+use crate::{exit::{is_binding, is_id, Selection}, json::Json, sys};
 use hahascale_runtime::Identity;
+use hahascale_serve::release::Source;
 use std::{io, path::{Path, PathBuf}};
 
 pub const SITE: &str = "https://haha2.cc.cd";
@@ -85,6 +86,7 @@ fn login_purpose(site: &str) -> String {
     format!("haha p2p link|user-login|v1|{site}")
 }
 const KEYS: &str = "hahascale|device-keys|v1";
+const SERVE: &str = "hahascale|serve|v1";
 const DIRECT: &str = "hahascale|direct-share|v1";
 const EXIT: &str = "hahascale|exit-always|https://haha2.cc.cd|v1";
 const ADAPTER: &str = "hahascale|adapter-always|https://haha2.cc.cd|v1";
@@ -106,6 +108,41 @@ pub enum Theme {
 /// The profile folder, or nothing in the offline preview.
 #[derive(Clone)]
 pub struct Store(pub Option<PathBuf>);
+
+/// The files of `hahascale_serve::station` for one account.
+pub struct AccountFiles {
+    store: Store,
+    account: String,
+}
+impl AccountFiles {
+    fn name(&self, name: &str) -> (String, bool) {
+        (format!("vpn\\{}.{name}", self.account), matches!(name, "signer" | "serve-cert" | "ssh-key"))
+    }
+}
+impl hahascale_serve::station::Files for AccountFiles {
+    fn read(&self, name: &str) -> io::Result<Option<String>> {
+        let (name, secret) = self.name(name);
+        let file = self.store.file(&name)?;
+        if file.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            return Ok(None);
+        }
+        if !secret {
+            return String::from_utf8(sys::read_small(&file, 1 << 22)?).map(Some).map_err(|_| sys::bad());
+        }
+        match self.store.sealed(&name, SERVE) {
+            // As with the keys: Windows can lose the protection. Then a new secret is made.
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                sys::rename(&file, &self.store.file(&format!("{name}.bad"))?)?;
+                Ok(None)
+            }
+            found => found.map(Some),
+        }
+    }
+    fn write(&self, name: &str, text: &str) -> bool {
+        let (name, secret) = self.name(name);
+        if secret { self.store.seal(&name, SERVE, text.as_bytes()) } else { self.store.write(&name, text) }
+    }
+}
 
 impl Store {
     pub fn open() -> Store {
@@ -164,6 +201,27 @@ impl Store {
     /// False keeps the sign-in in memory only.
     pub fn save_login(&self, login: &Login) -> bool {
         login.valid() && self.seal("vpn\\user-session.v1", &login_purpose(SITE), &login.encode())
+    }
+    /// Sign-ins of other accounts, for `hahascale switch`.
+    pub fn kept_logins(&self) -> Vec<Login> {
+        let folder = self.file("vpn").and_then(std::fs::read_dir);
+        let names = folder.into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+        let mut out: Vec<_> = names.filter_map(|n| self.kept_login(n.strip_suffix(".login")?)).collect();
+        out.sort_by(|a, b| a.username.cmp(&b.username));
+        out
+    }
+    fn kept_login(&self, account: &str) -> Option<Login> {
+        let raw = is_id(account).then(|| self.file(&format!("vpn\\{account}.login")).ok())??;
+        let raw = sys::unprotect(&sys::read_small(&raw, 8192).ok()?, &login_purpose(SITE)).ok()?;
+        Login::decode(&raw, SITE).filter(|v| v.account == account)
+    }
+    pub fn keep_login(&self, login: &Login) -> bool {
+        login.valid() && self.seal(&format!("vpn\\{}.login", login.account), &login_purpose(SITE), &login.encode())
+    }
+    pub fn drop_login(&self, account: &str) {
+        if let Some(f) = is_id(account).then(|| self.file(&format!("vpn\\{account}.login")).ok()).flatten() {
+            let _ = sys::remove(&f);
+        }
     }
     pub fn clear_login(&self) {
         if let Ok(f) = self.file("vpn\\user-session.v1") {
@@ -298,11 +356,53 @@ impl Store {
     pub fn save_ping_count(&self, v: u32) -> bool {
         self.write("haha-ping-count.txt", &v.to_string())
     }
+    pub fn shields(&self) -> bool {
+        self.plain("shields-up.txt", 8).trim() == "1"
+    }
+    pub fn save_shields(&self, up: bool) -> bool {
+        self.write("shields-up.txt", if up { "1" } else { "0" })
+    }
+    /// Answers to requests of the user center, for one account.
+    pub fn remote(&self, account: &str) -> Json {
+        Some(account).filter(|a| is_id(a)).and_then(|a| Json::parse(&self.plain(&format!("vpn\\{a}.remote"), 1 << 20))).unwrap_or_default()
+    }
+    pub fn save_remote(&self, account: &str, value: &Json) -> bool {
+        is_id(account) && self.write(&format!("vpn\\{account}.remote"), &value.to_string())
+    }
+    /// Settings of the network for one account, so that another one starts closed.
+    pub fn network(&self, account: &str) -> Json {
+        Some(account).filter(|a| is_id(a)).and_then(|a| Json::parse(&self.plain(&format!("vpn\\{a}.network"), 65536))).unwrap_or_default()
+    }
+    pub fn save_network(&self, account: &str, value: &Json) -> bool {
+        is_id(account) && self.write(&format!("vpn\\{account}.network"), &value.to_string())
+    }
+    /// What this device offers, and the lock of the account.
+    pub fn files(&self, account: &str) -> Option<AccountFiles> {
+        is_id(account).then(|| AccountFiles { store: self.clone(), account: account.into() })
+    }
+    /// Certificates of public names.
+    pub fn certificates(&self, account: &str) -> PathBuf {
+        self.0.clone().unwrap_or_default().join("certificates").join(account)
+    }
     pub fn update_check(&self) -> bool {
         self.plain("update-check.txt", 8).trim() != "0"
     }
     pub fn save_update_check(&self, on: bool) -> bool {
         self.write("update-check.txt", if on { "1" } else { "0" })
+    }
+    /// Where updates come from.
+    pub fn update_source(&self) -> Source {
+        Source::parse(&self.plain("update-source.txt", 8))
+    }
+    pub fn save_update_source(&self, from: Source) -> bool {
+        self.write("update-source.txt", from.word())
+    }
+    /// Only the user center and the command change this one.
+    pub fn auto_update(&self) -> bool {
+        self.plain("auto-update.txt", 8).trim() == "1"
+    }
+    pub fn save_auto_update(&self, on: bool) -> bool {
+        self.write("auto-update.txt", if on { "1" } else { "0" })
     }
 }
 
@@ -371,6 +471,8 @@ mod tests {
         assert!(id.len() == 64 && s.installation(&a).unwrap() == id && s.installation(&b).unwrap() != id);
         assert!(s.update_check() && s.save_update_check(false) && !s.update_check());
         assert!(s.save_update_check(true) && s.update_check());
+        assert!(s.update_source() == Source::Site && s.save_update_source(Source::Github) && s.update_source() == Source::Github);
+        assert!(!s.auto_update() && s.save_auto_update(true) && s.auto_update());
         std::fs::remove_dir_all(s.0.unwrap()).unwrap();
     }
 }

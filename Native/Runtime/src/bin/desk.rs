@@ -65,6 +65,41 @@ fn ticket(row: &str) -> io::Result<(&str, &str, &str)> {
     }
 }
 
+/// The devices that a lock allows. They arrive in several lines.
+type Signed = HashMap<[u8; 12], [u8; 32]>;
+#[derive(Default)]
+struct Locking(Signed);
+impl Locking {
+    /// The answer of the last line: these devices only, or all of them.
+    fn take(&mut self, rows: &[&str]) -> io::Result<Option<Option<Signed>>> {
+        fn bytes<const N: usize>(text: &str) -> io::Result<[u8; N]> {
+            let mut out = [0; N];
+            if !hex(text, 2 * N) {
+                return Err(invalid());
+            }
+            for (i, b) in out.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).map_err(|_| invalid())?;
+            }
+            Ok(out)
+        }
+        match rows {
+            ["OFF"] => return Ok(Some(None)),
+            ["BEGIN"] => self.0.clear(),
+            ["END"] => return Ok(Some(Some(std::mem::take(&mut self.0)))),
+            rows => {
+                for row in rows {
+                    let (id, key) = row.split_once(':').ok_or_else(invalid)?;
+                    self.0.insert(bytes(id)?, bytes(key)?);
+                }
+                if self.0.len() > 2048 {
+                    return Err(invalid());
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
 struct Selected {
     slot: u16,
     grant: Option<grants::Identity>,
@@ -107,6 +142,7 @@ struct State {
     previous: Vec<String>,
     codes: BTreeMap<u16, (bool, String)>,
     recent: HashMap<u16, (bool, u64)>,
+    locking: Locking,
     // The desktop shell passes a live TUN descriptor on its private socket.
     // Packets then never cross the text pipe.
     #[cfg(target_os = "linux")]
@@ -256,6 +292,12 @@ impl State {
             ["TRUST", peer] => {
                 rt.trust(slot(peer)?);
                 self.next_paths = 0;
+            }
+            ["LOCK", ref rows @ ..] => {
+                if let Some(signed) = self.locking.take(rows)? {
+                    rt.lock(signed);
+                    self.next_paths = 0;
+                }
             }
             ["PEERS", ref peers @ ..] => self.auth.replace(peers, self.own, at)?,
             ["GRANTS", ref rows @ ..] => self.auth.update(rows, self.own, at)?,
@@ -493,9 +535,10 @@ impl State {
     }
 }
 
-/// The secret and the known keys come first, one line each, then the ticket.
-fn identity(input: &mut impl BufRead) -> io::Result<(Identity, String)> {
+/// The secret and the known keys come first, one line each, then a lock if there is one, and the ticket.
+fn identity(input: &mut impl BufRead) -> io::Result<(Identity, Option<Signed>, String)> {
     let mut text = String::new();
+    let (mut locking, mut signed) = (Locking::default(), None);
     loop {
         let row = line(input)?.ok_or_else(invalid)?;
         let fields: Vec<_> = row.split('\t').collect();
@@ -504,7 +547,8 @@ fn identity(input: &mut impl BufRead) -> io::Result<(Identity, String)> {
             ["KNOWN", id, key] if !text.is_empty() && text.len() < Identity::LIMIT => {
                 text.push_str(&format!("\n{id} {key}"))
             }
-            ["OPEN", ..] => return Ok((Identity::parse(&text).ok_or_else(invalid)?, row)),
+            ["LOCK", ref rows @ ..] => signed = locking.take(rows)?.unwrap_or(signed),
+            ["OPEN", ..] => return Ok((Identity::parse(&text).ok_or_else(invalid)?, signed, row)),
             _ => return Err(invalid()),
         }
     }
@@ -562,8 +606,9 @@ fn run() -> io::Result<()> {
         return Err(invalid());
     }
     let mut input = io::BufReader::new(io::stdin());
-    let (identity, request) = identity(&mut input)?;
+    let (identity, signed, request) = identity(&mut input)?;
     let (mut runtime, own) = open(&request, identity)?;
+    runtime.lock(signed);
     drop(request);
     let mut session = State {
         own,
@@ -663,10 +708,13 @@ mod tests {
     fn the_identity_precedes_the_ticket() {
         let (secret, id) = ("ab".repeat(32), "c".repeat(24));
         let good = format!("IDENTITY\t{secret}\nKNOWN\t{id}\t{secret}\nOPEN\tx\n");
-        let (found, row) = identity(&mut good.as_bytes()).unwrap();
+        let (found, signed, row) = identity(&mut good.as_bytes()).unwrap();
         assert_eq!(found.to_text(), format!("{secret}\n{id} {secret}"));
-        assert_eq!(row, "OPEN\tx");
-        for bad in ["OPEN\tx\n", "KNOWN\ta\tb\n", "IDENTITY\tab\nOPEN\tx\n"] {
+        assert_eq!((row.as_str(), signed), ("OPEN\tx", None));
+        let locked = format!("IDENTITY\t{secret}\nLOCK\tBEGIN\nLOCK\t{id}:{secret}\nLOCK\tEND\nOPEN\tx\n");
+        let signed = identity(&mut locked.as_bytes()).unwrap().1.unwrap();
+        assert_eq!(signed, HashMap::from([([0xcc; 12], [0xab; 32])]));
+        for bad in ["IDENTITY\tab\nLOCK\tab\nOPEN\tx\n", "OPEN\tx\n", "KNOWN\ta\tb\n", "IDENTITY\tab\nOPEN\tx\n"] {
             assert!(identity(&mut bad.as_bytes()).is_err());
         }
     }

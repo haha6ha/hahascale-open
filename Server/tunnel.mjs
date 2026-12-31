@@ -181,6 +181,8 @@ export function createTunnel({db,one,all,run,clock,uid,hash,iso,origin,connectOr
   if(!all('PRAGMA table_info(tunnel_nodes)').some(c=>c.name==='meshIPv6')){
     db.exec("ALTER TABLE tunnel_nodes ADD COLUMN meshIPv6 INTEGER NOT NULL DEFAULT 0");
   }
+  // The devices of an account sign these keys, also while a device is offline.
+  db.exec('CREATE TABLE IF NOT EXISTS tunnel_keys(node TEXT PRIMARY KEY REFERENCES tunnel_nodes(id) ON DELETE CASCADE, key TEXT NOT NULL)');
   // Keep the durable node row and its installation identity independent from
   // the 16-bit address used in relay packets and direct coordination. Both
   // client address families currently encode that same 16-bit value.
@@ -317,7 +319,7 @@ export function createTunnel({db,one,all,run,clock,uid,hash,iso,origin,connectOr
     check(text(name,60)&&name.trim(),400,'请检查设备名称。');
     check(platforms.includes(os),400,'暂不支持该设备系统。');
     // The private part never leaves the device. A client without a key cannot reach one with a key.
-    check(b.publicKey===undefined||validKey(b.publicKey)&&b.meshIPv6===true,400,'设备公钥无效。');
+    check(b.publicKey===undefined||validKey(b.publicKey),400,'设备公钥无效。');
     cleanup();
     check(tickets.size<2048&&active.size<1024,503,'当前组网服务繁忙。');
     // The second half of the places is for accounts with few devices online.
@@ -632,6 +634,7 @@ export function createTunnel({db,one,all,run,clock,uid,hash,iso,origin,connectOr
       if(!p.wire.send(Buffer.from(JSON.stringify({v:1,id:p.id,ip:ipText(p.address),mtu}))))return drop(p);
       // Only the ticket that reached the authenticated tunnel may change the displayed version.
       run('UPDATE tunnel_nodes SET seen=?,clientVersion=?,meshIPv6=? WHERE id=?',clock(),p.clientVersion,+p.meshIPv6,p.id);
+      if(p.publicKey)run('INSERT INTO tunnel_keys VALUES(?,?) ON CONFLICT(node) DO UPDATE SET key=excluded.key',p.id,p.publicKey);
       admin.deviceEvent?.(p.owner,p.id,'online',ipText(p.address));
       secure.join(p);
     }catch{if(p)drop(p);deny()}
@@ -643,10 +646,21 @@ export function createTunnel({db,one,all,run,clock,uid,hash,iso,origin,connectOr
     direct.close();
     traffic.flushTunnels();
   }
+  // Id, name, address and last known public key of the devices of an account, and of connected ones shared with it.
+  function keys(owner){
+    const saved=new Map(all('SELECT k.node,k.key FROM tunnel_keys k JOIN tunnel_nodes n ON n.id=k.node WHERE n.owner=?',owner).map(r=>[r.node,r.key]));
+    const own=all(assigned+'WHERE n.owner=? ORDER BY n.slot',owner).filter(d=>saved.has(d.id))
+      .map(d=>({id:d.id,name:one('SELECT alias FROM inventory WHERE owner=? AND device=?',owner,d.id)?.alias||d.name,ip:place(owner,d).ip,key:saved.get(d.id)}));
+    const others=new Map();
+    for(const p of active.values())if(p.owner===owner)for(const o of p.numbers.keys())
+      if(o.owner!==owner&&o.publicKey)others.set(o.id,{id:o.id,name:views.alias(owner,o.id)||one('SELECT name FROM tunnel_nodes WHERE id=?',o.id)?.name||'',
+        ip:ipText(views.number(owner,o.id,o.slot)),key:o.publicKey,shared:true});
+    return [...own,...others.values()];
+  }
   function onlinePeers(viewer){
     return Array.from(active.values()).filter(p=>permitted(p)&&traffic.hasTunnelQuota(p.owner))
       .map(p=>({ownerId:p.owner,id:p.id,ip:ipText(views.number(viewer??p.owner,p.id,p.slot))}));
   }
-  return {list,seenBy,ticket,platforms,upgrade,close,onlinePeers,changeIPv4,revokeNode,disconnectNode,connectionId,activeExitCount,
+  return {list,seenBy,ticket,platforms,upgrade,close,onlinePeers,keys,changeIPv4,revokeNode,disconnectNode,connectionId,activeExitCount,
     refreshDirect:refresh,listenDirect:direct.listen,get directPort(){return direct.port},get directIpv6(){return direct.ipv6}};
 }

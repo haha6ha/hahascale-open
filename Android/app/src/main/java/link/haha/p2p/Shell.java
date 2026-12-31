@@ -677,7 +677,6 @@ abstract class Shell extends Ui {
         openBrowser(api.origin+path);
     }
     void openTerms(){launchBrowser(server+"/terms.html");}
-    void openDownloads(){launchBrowser(ReleaseCheck.DOWNLOADS);}
     private void openBrowser(String destination) {
         if (api==null||api.demo||account==null) return;
         launchBrowser(destination);

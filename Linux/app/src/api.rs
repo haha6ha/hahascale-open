@@ -1,6 +1,7 @@
 //! Controller client. Calls block. Credentials never leave the fixed HTTPS origin or follow a redirect.
 use crate::text::{self, is_hex, is_id, wall, L};
 use hahascale_core::pair::{grouped, Kind, Pair as Sealed, OVERHEAD};
+use hahascale_serve::release::{self, Source};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::{
@@ -149,6 +150,12 @@ pub struct Device {
     pub blocked: bool,
     pub locked: bool,
     pub limited: bool,
+    /// Set in the own row while the user center wants a setting changed.
+    pub settings: String,
+    /// Set in the own row. It changes with the lock of the account.
+    pub lock: String,
+    /// Its whole name on the internet, if it has a certificate.
+    pub cert_name: String,
 }
 impl Device {
     pub fn parse(row: &Value) -> Result<Self, Fail> {
@@ -193,6 +200,9 @@ impl Device {
             limited: ["blocked", "pendingApproval", "adminBlocked", "accountDisabled"]
                 .iter()
                 .any(|k| flag(row, k)),
+            settings: text(row, "settings"),
+            lock: text(row, "lock"),
+            cert_name: Some(text(row, "certName")).filter(|n| hahascale_serve::cert::label(n, HOST).is_some()).unwrap_or_default(),
         })
     }
 }
@@ -1114,39 +1124,48 @@ impl Pair<'_> {
 }
 
 // -- public data -------------------------------------------------------------
-fn numbers(version: &str) -> Option<[u32; 3]> {
-    let mut parts = version.split('.').map(|v| {
-        let plain = (1..=5).contains(&v.len())
-            && v.bytes().all(|b| b.is_ascii_digit())
-            && (v == "0" || !v.starts_with('0'));
-        plain.then(|| v.parse().ok()).flatten()
-    });
-    let found = [parts.next()??, parts.next()??, parts.next()??];
-    parts.next().is_none().then_some(found)
-}
-fn fetch(path: &str, limit: u64, seconds: u64) -> Option<Vec<u8>> {
-    let reply = request("GET", path, Duration::from_secs(seconds)).call().ok()?;
-    if reply.status() != 200 {
-        return None;
+/// A file of the official site or GitHub. GitHub sends its files from another host, so its answers may lead on.
+fn download(url: &str, limit: u64, seconds: u64) -> Option<Vec<u8>> {
+    let mut url = url.to_string();
+    for _ in 0..5 {
+        let reply = match url.strip_prefix(release::SITE) {
+            Some(path) => request("GET", path, Duration::from_secs(seconds)),
+            None => agent(Duration::from_secs(seconds)).request("GET", &url),
+        }.call().ok()?;
+        match reply.status() {
+            200 => return body(reply, limit),
+            301 | 302 | 303 | 307 | 308 => {
+                let next = reply.header("Location").unwrap_or_default().to_string();
+                if !release::follow(&url) || !release::follow(&next) {
+                    return None;
+                }
+                url = next;
+            }
+            _ => return None,
+        }
     }
+    None
+}
+fn body(reply: ureq::Response, limit: u64) -> Option<Vec<u8>> {
     let mut data = Vec::new();
     reply.into_reader().take(limit + 1).read_to_end(&mut data).ok()?;
     (data.len() as u64 <= limit).then_some(data)
 }
-/// The published version if it is newer. Sends no account data. No URL in the feed is ever opened.
-pub fn latest_release() -> Option<Option<String>> {
-    let data: Value = serde_json::from_slice(&fetch("/releases.json", 32768, 7)?).ok()?;
-    let linux = &data["linuxDesktop"];
-    if data["schema"] != 1 || !linux["files"].is_array() {
-        return None;
-    }
-    let latest = linux["latest"].as_str()?;
-    Some((numbers(latest)? > numbers(VERSION)?).then(|| latest.into()))
+/// The newest published version, or exactly this one. Sends no account data. No URL in the feed is ever opened.
+pub fn published(source: Source, version: Option<&str>) -> Option<String> {
+    let feed = download(&source.feed(version), release::FEED as u64, 15)?;
+    release::version(&feed, "linuxDesktop").filter(|v| version.is_none_or(|w| w == v))
+}
+/// The published version if it is newer.
+pub fn latest_release(source: Source) -> Option<Option<String>> {
+    let latest = published(source, None)?;
+    Some((release::numbers(&latest)? > release::numbers(VERSION)?).then_some(latest))
 }
 const NOTICE: &str = "/api/release-notice";
 /// The administrator's words about the new version, in Chinese and English. Empty if there are none.
 pub fn release_words() -> [String; 2] {
-    let data: Value = fetch(NOTICE, 32768, 7).and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default();
+    let reply = request("GET", NOTICE, Duration::from_secs(7)).call().ok().filter(|r| r.status() == 200);
+    let data: Value = reply.and_then(|r| body(r, 32768)).and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default();
     both(&data["linux"])
 }
 /// A language without words shows those of the other one.
@@ -1155,8 +1174,8 @@ fn both(own: &Value) -> [String; 2] {
     let (zh, en) = (word("zh"), word("en"));
     [if zh.is_empty() { en } else { zh }.into(), if en.is_empty() { zh } else { en }.into()]
 }
-pub fn install_script() -> Option<Vec<u8>> {
-    fetch("/install.sh", 1 << 20, 30).filter(|s| s.starts_with(b"#!/bin/sh\n# hahascale for Linux."))
+pub fn install_script(source: Source, version: &str) -> Option<Vec<u8>> {
+    download(&source.file(version, &format!("install-{version}.sh")), 1 << 20, 30).filter(|s| s.starts_with(b"#!/bin/sh\n# hahascale for Linux."))
 }
 /// Milliseconds to open an HTTPS connection to the server.
 pub fn reach(v6: bool) -> Option<u64> {
@@ -1226,13 +1245,6 @@ mod tests {
         }
         for bad in ["", ".a", "a.", " a", "a/b", "a\\b", "con", "CON.txt", "nul .x", "com1.txt", "lpt²", "a\u{202e}b", "a\nb", &"a".repeat(101)] {
             assert!(!valid_name(bad), "{bad}");
-        }
-    }
-    #[test]
-    fn versions() {
-        assert!(numbers("1.10.0") > numbers("1.9.12"));
-        for bad in ["1.9", "1.9.1.1", "01.9.1", "1.9.x", "1.9.123456", ""] {
-            assert_eq!(numbers(bad), None);
         }
     }
     #[test]

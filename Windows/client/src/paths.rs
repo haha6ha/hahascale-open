@@ -56,6 +56,10 @@ impl Paths {
         self.udp = Some(udp);
         self.peers = peers.into_iter().collect();
     }
+    /// Whether UDP works here, once known.
+    pub fn udp(&self) -> Option<bool> {
+        self.udp
+    }
     pub fn get(&self, peer: u16, now: Instant) -> Path {
         let sent = self.sends.get(&peer).filter(|v| now.duration_since(v.1) < LIFETIME).map(|v| v.0);
         let code = self.peers.get(&peer).map_or(Code::Local(self.udp), |r| Code::Peer(*r));
@@ -139,6 +143,9 @@ impl Path {
             Code::Peer(Reason::NoAddress) => l("对端没有提供可用的直连地址。", "The peer has no usable direct address."),
             _ => l("组网组件尚未报告路径详情。", "The network component hasn't reported path details yet."),
         }
+    }
+    pub fn changed(&self) -> bool {
+        self.changed
     }
     /// Known to go through the relay.
     pub fn relayed(&self) -> bool {

@@ -4,7 +4,11 @@
 set -eu
 
 version=@VERSION@
-site=https://haha2.cc.cd/downloads
+# "hahascale update --source github" gets the same files from GitHub.
+case "${HAHASCALE_SOURCE:-}" in
+    github) site=https://github.com/haha6ha/hahascale-open/releases/download/v$version ;;
+    *) site=https://haha2.cc.cd/downloads ;;
+esac
 sums='@SUMS@'
 
 say() {
@@ -75,6 +79,8 @@ main() {
     chmod 755 "$temp"  # apt reads the file as another user.
     chmod 644 "$temp/$file"
     # Up to 1.9.2 a user could install without root. That copy would hide the new one. Accounts are kept.
+    # The service updates without a HOME.
+    HOME=${HOME:-/root}
     old=$HOME/.local/lib/hahascale
     [ ! -f "$old/install.sh" ] || (PATH=/usr/bin:/bin:$PATH; sh "$old/install.sh" --uninstall) </dev/null >/dev/null 2>&1 || :
     startup=${XDG_CONFIG_HOME:-$HOME/.config}/autostart/hahascale.desktop
@@ -85,8 +91,18 @@ main() {
         ! systemctl is-active --quiet hahascaled.service 2>/dev/null || running=1
         $root sh /opt/hahascale/install.sh --uninstall </dev/null >/dev/null || :
     fi
-    # The script itself may be on stdin, so package managers must not read it.
+    # Package managers refuse to go back to an older version, unless asked in their own way.
+    have=
     case $kind in
+        deb) have=$(dpkg-query -W -f '${Status} ${Version}' hahascale 2>/dev/null | sed -n 's/^install ok installed //p') ;;
+        rpm) have=$(rpm -q --qf '%{VERSION}' hahascale 2>/dev/null) || have= ;;
+    esac
+    older=
+    if [ -n "$have" ] && [ "$have" != "$version" ] && [ "$(printf '%s\n' "$have" "$version" | sort -V | tail -n 1)" = "$have" ]; then older=1; fi
+    # The script itself may be on stdin, so package managers must not read it.
+    case $kind$older in
+        deb1) $root dpkg -i "$temp/$file" </dev/null ;;
+        rpm1) $root rpm -U --oldpackage "$temp/$file" </dev/null ;;
         deb)
             extra=--no-install-recommends
             [ -z "$desktop" ] || { extra=--install-recommends; $root apt-get update </dev/null || :; }

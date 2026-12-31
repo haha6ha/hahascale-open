@@ -1,7 +1,8 @@
 //! One sign-in and its tunnel, also across pauses and reconnects. Methods
 //! that reach the network block and belong on a worker thread.
 use crate::{
-    api::{canceled, invalid, lock, Api, Cancel, Res},
+    api::{canceled, invalid, Api, Cancel, Res},
+    sys::lock,
     engine::{self, Command, Engine, Event, Ticket},
     exit::{address, is_id, Device, Directory, SharedDevice},
     json::Json,
@@ -11,6 +12,7 @@ use crate::{
 };
 use hahascale_links::{Agent, Options};
 use hahascale_runtime::{slot, Identity};
+use hahascale_serve::station::Station;
 use std::{
     collections::HashSet,
     sync::{Arc, Condvar, Mutex, Weak},
@@ -96,6 +98,8 @@ pub struct Session {
     connect: Connect,
     launch: Launch,
     notify: Box<dyn Fn(Note) + Send + Sync>,
+    /// What this device offers, for one account.
+    station: Mutex<Option<(String, Arc<Station>)>>,
 }
 /// Captured before asking, so that a choice cannot reach another connection.
 #[derive(Clone)]
@@ -118,6 +122,7 @@ impl Session {
             connect,
             launch,
             notify: Box::new(notify),
+            station: Mutex::default(),
         })
     }
     fn read<T>(&self, f: impl FnOnce(&State) -> T) -> T {
@@ -137,6 +142,40 @@ impl Session {
             let ok = !disposed && r.keep_login && !a.expired() && is_id(&r.device) && address(&r.ip);
             ok.then(|| format!("{}/{}", a.account(), r.device))
         })
+    }
+    /// None without a connection, or if its files cannot be read.
+    pub fn station(&self) -> Option<Arc<Station>> {
+        self.station_of(self.binding()?.split('/').next()?)
+    }
+    fn station_of(&self, account: &str) -> Option<Arc<Station>> {
+        let mut now = lock(&self.station);
+        if now.as_ref().is_none_or(|v| v.0 != account) {
+            let files = Arc::new(self.store.files(account)?);
+            *now = Some((account.into(), Arc::new(Station::open(files, &self.store.certificates(account), CONNECT)?)));
+        }
+        now.as_ref().map(|v| v.1.clone())
+    }
+    /// The key by which ssh knows this device, made when it is first needed.
+    pub fn ssh_key(&self) -> Option<String> {
+        use hahascale_serve::station::Files;
+        let files = self.store.files(self.binding()?.split('/').next()?)?;
+        // Two visitors at once must see the same.
+        let _turn = lock(&self.station);
+        if let Some(key) = files.read("ssh-key").ok()? {
+            return Some(key);
+        }
+        let key = crate::sys::hex(&crate::sys::random::<32>().ok()?);
+        files.write("ssh-key", &key).then_some(key)
+    }
+    /// The public key of this device in the tunnel.
+    pub fn own_key(&self) -> Option<String> {
+        self.live(|_, r| r.keys.as_ref().map(|k| k.public()))
+    }
+    /// For the shared code, which has another kind of JSON.
+    pub fn ask_server(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let (api, id, ..) = self.connected().map_err(|e| e.to_string())?;
+        let reply = self.checked(&api, id, api.call(path, Some(crate::offers::to_json(body)))).map_err(|e| e.to_string())?;
+        Ok(crate::offers::to_value(&reply))
     }
     pub fn username(&self) -> String {
         self.read(|s| s.paused.as_ref().or(s.run.as_ref().map(|r| &r.0)).map(|a| a.username())).unwrap_or_default()
@@ -163,6 +202,9 @@ impl Session {
     }
     pub fn path(&self, ip: &str) -> Path {
         self.live(|_, r| Some(r.paths.get(slot(ip).ok()?, Instant::now()))).unwrap_or_default()
+    }
+    pub fn udp(&self) -> Option<bool> {
+        self.live(|_, r| r.paths.udp())
     }
     /// A connection with one known key, for the pictures of the pages.
     #[cfg(test)]
@@ -352,8 +394,12 @@ impl Session {
             .store
             .keys(&account)
             .map_err(|_| l("无法读取或保存本机的加密密钥。", "Could not read or save the encryption key of this device."))?;
+        let station = self
+            .station_of(&account)
+            .ok_or_else(|| l("无法读取设备锁或本机共享的设置，未连接。", "Could not read the lock or what this device shares, so nothing was connected."))?;
+        station.fresh();
         let reply = api.ticket(&installation, &keys.public())?;
-        let ticket = Ticket { keys, token: reply.str("token").into(), id: reply.str("id").into(), ip: reply.str("ip").into() };
+        let ticket = Ticket { signed: station.signed(), keys, token: reply.str("token").into(), id: reply.str("id").into(), ip: reply.str("ip").into() };
         if !self.alive(id) || !is_id(&ticket.id) || reply.get("mtu").int() != Some(1280) || !address(&ticket.ip)
             || !hahascale_runtime::hex(&ticket.token, 64)
         {
@@ -436,6 +482,9 @@ impl Session {
                 run.ip = own.into();
                 run.ready = Some(true);
                 run.can_share = true;
+                if let Some(e) = run.engine.as_ref().filter(|_| self.store.shields()) {
+                    e.send(Command::Shields(true));
+                }
                 let api = api.clone();
                 self.remember(s, &api, true);
                 let allowed = s.always_share && !api.expired()
@@ -625,6 +674,16 @@ impl Session {
         }
         Directory::new(&reply, &own, devices).ok_or_else(invalid)
     }
+    /// What this device uses. The answer has what the user center asks for.
+    pub fn report_settings(&self, body: &Json) -> Res<Json> {
+        let (api, id, ..) = self.connected()?;
+        self.checked(&api, id, api.call("tunnel/settings", Some(body.clone())))
+    }
+    /// Subnets that this device shares, and those of the other devices.
+    pub fn report_routes(&self, body: &Json) -> Res<Json> {
+        let (api, id, ..) = self.connected()?;
+        self.checked(&api, id, api.call("tunnel/routes", Some(body.clone())))
+    }
     pub fn favorite(&self, device: &str, on: bool) -> Res<()> {
         let (api, id, ..) = self.connected()?;
         if !self.live(|_, r| Some(r.devices.contains(device))).unwrap_or(false) {
@@ -805,29 +864,38 @@ fn sort_devices(rows: &[Json], username: &str, account: &str, own: &str) -> (Vec
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::{api::tests::{fake, ok, signed, SALT, USER}, sys::scratch};
     use std::sync::mpsc;
 
-    struct Fixture {
-        session: Arc<Session>,
+    pub struct Fixture {
+        pub session: Arc<Session>,
         notes: Mutex<mpsc::Receiver<Note>>,
         events: Arc<Mutex<Option<Box<dyn Fn(Event) + Send>>>>,
         calls: Arc<Mutex<Vec<String>>>,
-        store: Store,
+        /// Every body sent to a path, and what the controller answers there.
+        pub said: Arc<Mutex<Vec<(String, String)>>>,
+        pub answers: Arc<Mutex<std::collections::HashMap<&'static str, String>>>,
+        pub store: Store,
     }
     // The engine is real but its peer is a closed loopback port; the tests
     // deliver the events themselves.
-    fn fixture(store: Store, me: u32) -> Fixture {
+    pub fn fixture(store: Store, me: u32) -> Fixture {
         let calls: Arc<Mutex<Vec<String>>> = Arc::default();
         let events: Arc<Mutex<Option<Box<dyn Fn(Event) + Send>>>> = Arc::default();
         let (tx, notes) = mpsc::channel();
+        let (said, answers): (Arc<Mutex<Vec<_>>>, Arc<Mutex<std::collections::HashMap<_, String>>>) = Default::default();
         let (log, slot) = (calls.clone(), events.clone());
+        let (bodies, given) = (said.clone(), answers.clone());
         let connect: Connect = Box::new(move || {
-            let log = log.clone();
-            Ok(fake(move |path, _| {
+            let (log, bodies, given) = (log.clone(), bodies.clone(), given.clone());
+            Ok(fake(move |path, body| {
                 lock(&log).push(path.into());
+                lock(&bodies).push((path.to_owned(), body.to_owned()));
+                if let Some(v) = lock(&given).get(path) {
+                    return ok(v);
+                }
                 match path {
                     "salt" => ok(SALT),
                     "login" => signed(),
@@ -851,7 +919,7 @@ mod tests {
         let session = Session::with(store.clone(), connect, launch, move |n| {
             let _ = tx.send(n);
         });
-        Fixture { session, notes: Mutex::new(notes), events, calls, store }
+        Fixture { session, notes: Mutex::new(notes), events, calls, said, answers, store }
     }
     impl Fixture {
         fn fire(&self, e: Event) {
@@ -871,7 +939,7 @@ mod tests {
                 self.session.open(how)
             })
         }
-        fn sign_in(&self) {
+        pub fn sign_in(&self) {
             self.open(SignIn::Password { username: "Alice", password: "secret", invite: None }).unwrap();
         }
         fn wait_for(&self, path: &str, times: usize) {

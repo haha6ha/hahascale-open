@@ -2,7 +2,7 @@
 //! and receives events; packets go straight to the adapter channel.
 use crate::{json::Json, sys, tls::Tls};
 use hahascale_core::{mesh_peer, MTU};
-use hahascale_runtime::{dial, echo, grants, hosted::Channel, now, slot, Identity, Runtime};
+use hahascale_runtime::{dial, doors, echo, grants, hosted::Channel, names::Names, now, slot, subnet::{local_traffic, Net, Upstream}, Identity, Runtime};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io,
@@ -15,6 +15,7 @@ use std::{
 };
 
 use crate::store::CONNECT as HOST;
+use hahascale_serve::station::Signed;
 const START: Duration = Duration::from_secs(15);
 /// The controller probes a quiet connection well within this time.
 const SILENCE: Duration = Duration::from_secs(35);
@@ -36,6 +37,8 @@ pub struct Ticket {
     pub id: String,
     pub ip: String,
     pub keys: Identity,
+    /// The lock of the account, known before the first packet.
+    pub signed: Signed,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choice {
@@ -46,6 +49,16 @@ pub enum Choice {
 pub type Sink = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 pub enum Command {
     DirectShare(bool),
+    /// Refuse connections that other devices open.
+    Shields(bool),
+    /// Subnets behind this device, and those behind own devices.
+    Subnets(Vec<Net>, Vec<(Net, u16)>),
+    /// Answer questions about these devices.
+    Names(Option<Names>),
+    /// Ports of this device that are answered here.
+    Doors(Vec<u16>, doors::Serve),
+    /// Only these devices with these keys, or all of them.
+    Lock(Signed),
     /// This account's other devices.
     Peers(Vec<String>),
     /// A complete set of grants between accounts, see `exit::Directory::rows`.
@@ -182,7 +195,7 @@ impl State {
             if (p[9] == 1 || (p[0] >> 4 == 6 && p[6] == 58)) && !self.auth.own(peer, at) {
                 return Ok(());
             }
-        } else if self.selected.is_none() {
+        } else if self.selected.is_none() && !local_traffic(p, self.own, true) && !rt.carries(p, true) {
             return Ok(());
         }
         let direct = rt.submit_tun(p)?;
@@ -241,6 +254,11 @@ impl State {
                 self.next_paths = 0;
                 out(Event::DirectShare(on));
             }
+            Command::Shields(up) => rt.set_shields(up),
+            Command::Subnets(provide, via) => rt.set_subnets(&provide, &via),
+            Command::Doors(ports, serve) => rt.set_doors(&ports, serve),
+            Command::Lock(signed) => rt.lock(signed),
+            Command::Names(names) => rt.set_names(names, Upstream::None),
             Command::Peers(peers) => self.auth.replace(&refs(&peers), self.own, at)?,
             Command::Grants(rows) => {
                 self.auth.update(&["BEGIN"], self.own, at)?;
@@ -333,7 +351,8 @@ impl State {
     /// Packets answered here never reach the adapter.
     fn answered(&mut self, rt: &mut Runtime, packet: &[u8], at: u64, out: Out) -> io::Result<bool> {
         let Some(peer) = mesh_peer(packet, self.own, false) else {
-            return Ok(!self.selected.as_ref().is_some_and(|e| e.connected && !e.paused));
+            // The runtime has checked who may speak for a subnet.
+            return Ok(!local_traffic(packet, self.own, false) && !rt.carries(packet, false) && !self.selected.as_ref().is_some_and(|e| e.connected && !e.paused));
         };
         let v6 = packet[0] >> 4 == 6;
         if v6 && packet[6] != 58 || !v6 && packet[9] != 1 {
@@ -495,7 +514,9 @@ fn open(ticket: &Ticket, fixture: Option<SocketAddr>) -> io::Result<(Runtime, Li
             if !greeted(&text, ticket) {
                 return Err(bad());
             }
-            return Ok((Runtime::attached(wire, ticket.keys.clone())?, link));
+            let mut rt = Runtime::attached(wire, ticket.keys.clone())?;
+            rt.lock(ticket.signed.clone());
+            return Ok((rt, link));
         }
         if Instant::now() > end {
             return Err(io::ErrorKind::TimedOut.into());
@@ -575,6 +596,8 @@ impl Engine {
         let flag = stop.clone();
         std::thread::Builder::new().name("tunnel".into()).spawn(move || {
             let result = run(ticket, fixture, &rx, &flag, &mut |e| events(e));
+            // No command is accepted once the end is known.
+            drop(rx);
             events(Event::Closed(result.is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)));
         })?;
         Ok(Engine { tx, stop })
@@ -645,6 +668,7 @@ pub fn fixture(address: &str) -> io::Result<()> {
         let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         Ok(Some(match f[..] {
             ["DIRECTSHARE", v] => Command::DirectShare(v == "1"),
+            ["SHIELDS", v] => Command::Shields(v == "1"),
             ["PEERS", ref v @ ..] => Command::Peers(list(v)),
             ["GRANTS", "BEGIN"] => {
                 rows.clear();
@@ -693,7 +717,7 @@ pub fn fixture(address: &str) -> io::Result<()> {
     let ["OPEN", token, id, own] = first.split('\t').collect::<Vec<_>>()[..] else {
         return Err(bad());
     };
-    let ticket = Ticket { token: token.into(), id: id.into(), ip: own.into(), keys: Identity::parse(&keys).ok_or_else(bad)? };
+    let ticket = Ticket { token: token.into(), id: id.into(), ip: own.into(), keys: Identity::parse(&keys).ok_or_else(bad)?, signed: None };
     let print = |s: String| {
         let mut out = io::stdout().lock();
         let _ = writeln!(out, "{s}").and_then(|_| out.flush());
@@ -732,7 +756,7 @@ mod tests {
     }
     #[test]
     fn greeting_must_match_the_ticket() {
-        let t = Ticket { token: "a".repeat(64), id: "b".repeat(24), ip: "10.203.0.7".into(), keys: Identity::generate().unwrap() };
+        let t = Ticket { token: "a".repeat(64), id: "b".repeat(24), ip: "10.203.0.7".into(), keys: Identity::generate().unwrap(), signed: None };
         let good = format!(r#"{{"v":1,"id":"{}","ip":"10.203.0.7","mtu":1280}}"#, t.id);
         assert!(greeted(good.as_bytes(), &t));
         for bad in [good.replace("0.7", "0.8"), good.replace("1280", "1500"), good.replace("{", "{\"error\":1,"), " ".repeat(600)] {
@@ -745,7 +769,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         std::thread::spawn(move || drop(listener.accept()));
         let (tx, rx) = mpsc::channel();
-        let t = Ticket { token: "a".repeat(64), id: "b".repeat(24), ip: "10.203.0.7".into(), keys: Identity::generate().unwrap() };
+        let t = Ticket { token: "a".repeat(64), id: "b".repeat(24), ip: "10.203.0.7".into(), keys: Identity::generate().unwrap(), signed: None };
         let e = Engine::start(t, Some(address), move |e| tx.send(e).unwrap()).unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Event::Closed(false));
         assert!(!e.send(Command::StopPing));

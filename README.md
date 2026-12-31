@@ -8,27 +8,47 @@ hahascale 把你的设备连成一个私人网络。设备之间的内容端到�
 
 | 目录 | 内容 | 版本 |
 | --- | --- | --- |
-| [Windows](Windows/README.md) | Windows 10 / 11 x64 客户端和安装程序，Rust | 2.2.0 |
+| [Windows](Windows/README.md) | Windows 10 / 11 x64 客户端和安装程序，Rust | 2.3.0 |
 | [LegacyWin](LegacyWin/XP.md) | Windows 极致兼容版，XP SP3 至 Windows 10，C | 2.2.0-r1 |
-| `Android` | Android 5.0 及以上，Java 界面和 Rust 引擎 | 2.2.0 |
-| [Linux/app](Linux/app/package/INSTALL.md) | Linux 命令、后台服务和桌面窗口，Rust。支持 x86_64、aarch64、armv7、i686 | 2.2.0 |
+| `Android` | Android 5.0 及以上，Java 界面和 Rust 引擎 | 2.3.0 |
+| [Linux/app](Linux/app/package/INSTALL.md) | Linux 命令、后台服务和桌面窗口，Rust。支持 x86_64、aarch64、armv7、i686 | 2.3.0 |
 | `Native` | 各平台共用的 Rust 网络核心 | |
-| [Server](Server/README.md) | 服务器的中继、互传、密码和注销代码，供检查，不能单独运行 | 2.2.0 |
+| [Server](Server/README.md) | 服务器的中继、互传、密码和注销代码，供检查，不能单独运行 | 2.3.0 |
 | `Fonts` | Linux 和极致兼容版使用的中文字体 | |
 
-`Native` 分为几部分：
+### 代码结构
 
-| 目录 | 作用 |
-| --- | --- |
-| `Native/src` | 加密（WireGuard）、P2P 直连、访问规则、出口、设备配对 |
-| `Native/Runtime` | 与服务器的连接、设备身份、出口服务。附带 `hahascale-server`，用于在无桌面的 Linux 或 Windows 上提供出口 |
-| `Native/Links` | 公开链接和密码证明 |
-| `Native/Android` | 给 Android 的 JNI 库 |
-| `Native/Apple` | 给 macOS、iOS 的 C 接口。尚未随正式版发布，也未在真机验收 |
+各平台是一层外壳，负责界面、系统网卡和权限。加密、直连和访问规则都在共用的 `Native` 里，只写一次。
+
+```
+界面和命令            Windows/client    Linux/app    Android (Java)    LegacyWin (C)
+                            │               │              │                │
+设备提供的功能        Native/Serve ─────────┴──────────────┘           自己的实现
+                            │
+连接和设备身份        Native/Runtime（Android 经 Native/Android 调用）
+                            │
+加密、直连、规则      Native/src
+```
+
+一个数据包的路径：系统网卡 → 外壳 → `Native/Runtime` → `Native/src/secure.rs` 加密 → UDP 直连，或 WebSocket 经服务器中继 → 对方按相反顺序解开。
+
+| 目录 | 作用 | 从哪里看起 |
+| --- | --- | --- |
+| `Native/src` | 加密（WireGuard）、P2P 直连、访问规则、设备配对 | `secure.rs`、`direct.rs`、`policy.rs` |
+| `Native/Runtime` | 与服务器的连接、设备身份、出口、设备名、子网。附带 `hahascale-server`，用于在无桌面的 Linux 或 Windows 上提供出口 | `lib.rs`、`identity.rs` |
+| `Native/Serve` | 设备提供给其他设备的功能：`serve`、`drive`、证书、设备锁、应用连接器，以及查找新版本 | `lock.rs`、`serve.rs`、`release.rs` |
+| `Native/Links` | 公开链接和密码证明 | `password.rs` |
+| `Native/Android` | 给 Android 的 JNI 库 | `engine.rs` |
+| `Native/Apple` | 给 macOS、iOS 的 C 接口。尚未随正式版发布，也未在真机验收 | |
+| `Windows/client` | 窗口（`app.rs`、`prefs.rs`、`ui.rs`）、隧道线程（`engine.rs`）、虚拟网卡（`tun.rs`）、命令行（`cli.rs`） | `main.rs` |
+| `Windows/setup` | 安装、更新、修复和卸载 | `deploy.rs` |
+| `Linux/app` | 后台服务（`service.rs`）、命令行（`commands.rs`）、GTK 窗口（`window/`）、打包（`pack.py`） | `main.rs` |
+| `Android/app` | 界面（`Shell.java`、`MainActivity.java`）、VpnService（`MeshVpn.java`） | `MainActivity.java` |
 
 ### 文档
 
 - [服务器能看到什么](docs/PRIVACY.md)
+- [设备锁](docs/LOCK.md)
 - [构建说明](docs/BUILD.md)
 - [macOS 和 iOS 开发参考](docs/APPLE.md)，也说明了服务器接口和协议
 
@@ -57,27 +77,48 @@ hahascale joins your devices into one private network. Traffic between devices i
 
 | Folder | Contents | Version |
 | --- | --- | --- |
-| [Windows](Windows/README.md) | Client and installer for Windows 10 / 11 x64, in Rust | 2.2.0 |
+| [Windows](Windows/README.md) | Client and installer for Windows 10 / 11 x64, in Rust | 2.3.0 |
 | [LegacyWin](LegacyWin/XP.md) | Windows Ultra Compatible, for XP SP3 to Windows 10, in C | 2.2.0-r1 |
-| `Android` | Android 5.0 and later, a Java interface with a Rust engine | 2.2.0 |
-| [Linux/app](Linux/app/package/INSTALL.md) | Linux commands, background service and desktop window, in Rust. x86_64, aarch64, armv7 and i686 | 2.2.0 |
+| `Android` | Android 5.0 and later, a Java interface with a Rust engine | 2.3.0 |
+| [Linux/app](Linux/app/package/INSTALL.md) | Linux commands, background service and desktop window, in Rust. x86_64, aarch64, armv7 and i686 | 2.3.0 |
 | `Native` | The Rust network core shared by all platforms | |
-| [Server](Server/README.md) | The relay, transfer, password and account closing code of the server, for inspection. It does not run on its own | 2.2.0 |
+| [Server](Server/README.md) | The relay, transfer, password and account closing code of the server, for inspection. It does not run on its own | 2.3.0 |
 | `Fonts` | Chinese fonts for Linux and the Ultra Compatible edition | |
 
-`Native` has several parts:
+### Code structure
 
-| Folder | Purpose |
-| --- | --- |
-| `Native/src` | Encryption (WireGuard), direct P2P paths, access rules, exit nodes, device pairing |
-| `Native/Runtime` | The connection to the server, device identity and the exit service. Includes `hahascale-server`, which offers an exit node on Linux or Windows without a desktop |
-| `Native/Links` | Public links and the password proof |
-| `Native/Android` | The JNI library for Android |
-| `Native/Apple` | A C interface for macOS and iOS. Not part of a release yet and not verified on real devices |
+Each platform is a shell for the interface, the system's network adapter and permissions. Encryption, direct paths and access rules are written once, in the shared `Native` folder.
+
+```
+Interface, commands   Windows/client    Linux/app    Android (Java)    LegacyWin (C)
+                            │               │              │                │
+What a device offers  Native/Serve ─────────┴──────────────┘           its own code
+                            │
+Connection, identity  Native/Runtime (Android calls it through Native/Android)
+                            │
+Encryption, paths,    Native/src
+rules
+```
+
+The way of a packet: network adapter → shell → `Native/Runtime` → encrypted in `Native/src/secure.rs` → direct UDP, or a WebSocket through the server's relay → the other device undoes this in reverse.
+
+| Folder | Purpose | Start with |
+| --- | --- | --- |
+| `Native/src` | Encryption (WireGuard), direct P2P paths, access rules, device pairing | `secure.rs`, `direct.rs`, `policy.rs` |
+| `Native/Runtime` | The connection to the server, device identity, exit nodes, device names and subnets. Includes `hahascale-server`, which offers an exit node on Linux or Windows without a desktop | `lib.rs`, `identity.rs` |
+| `Native/Serve` | What a device offers to others: `serve`, `drive`, certificates, the device lock and app connectors. Also finds new versions | `lock.rs`, `serve.rs`, `release.rs` |
+| `Native/Links` | Public links and the password proof | `password.rs` |
+| `Native/Android` | The JNI library for Android | `engine.rs` |
+| `Native/Apple` | A C interface for macOS and iOS. Not part of a release yet and not verified on real devices | |
+| `Windows/client` | Window (`app.rs`, `prefs.rs`, `ui.rs`), tunnel thread (`engine.rs`), virtual adapter (`tun.rs`), command line (`cli.rs`) | `main.rs` |
+| `Windows/setup` | Installing, updating, repairing and uninstalling | `deploy.rs` |
+| `Linux/app` | Background service (`service.rs`), command line (`commands.rs`), GTK window (`window/`), packaging (`pack.py`) | `main.rs` |
+| `Android/app` | Interface (`Shell.java`, `MainActivity.java`), VpnService (`MeshVpn.java`) | `MainActivity.java` |
 
 ### Documents
 
 - [What the server can see](docs/PRIVACY.md)
+- [Device lock](docs/LOCK.md)
 - [Building](docs/BUILD.md)
 - [Reference for macOS and iOS](docs/APPLE.md), which also describes the server API and the protocol
 

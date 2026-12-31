@@ -75,5 +75,4 @@ test('A device on hold, an ended session or a disabled account cannot connect',t
 test('The public key has to be valid',t=>{
   const {ticket}=fixture(t);
   assert.throws(()=>ticket({publicKey:'zz'}),{status:400});
-  assert.throws(()=>ticket({meshIPv6:false}),{status:400});
 });

@@ -22,13 +22,15 @@ use windows::{
     },
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, WAIT_TIMEOUT},
+    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, WAIT_TIMEOUT},
     System::{Diagnostics::ToolHelp::*, Registry::*, Threading::*},
+    UI::WindowsAndMessaging::{SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE},
 };
 
 const UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const STEM: &str = "hahascale-x64-";
+const COMMAND: &str = r"cli\hahascale.exe";
 const HASHES: [&str; 4] = ["StartShortcutHash", "DesktopShortcutHash", "RepairCacheHash", "UninstallerHash"];
 
 pub fn folder(id: &GUID) -> io::Result<PathBuf> {
@@ -92,6 +94,35 @@ fn autostart(from: &Path, to: Option<&Path>) {
             None => delete(RUN, "hahascale"),
         }
     }
+}
+
+/// The user's PATH as it is stored, with its type. Empty when there is none.
+pub fn user_path() -> io::Result<(u32, String)> {
+    let mut data = vec![0u16; 32768];
+    let (mut kind, mut n) = (0, data.len() as u32 * 2);
+    // SAFETY: terminated names and a buffer of n bytes.
+    let code = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, wide("Environment").as_ptr(), wide("Path").as_ptr(), RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, &mut kind, data.as_mut_ptr().cast(), &mut n)
+    };
+    match code {
+        ERROR_SUCCESS => Ok((kind, String::from_utf16(data.split(|c| *c == 0).next().unwrap_or(&[])).map_err(|_| bad())?)),
+        ERROR_FILE_NOT_FOUND => Ok((REG_EXPAND_SZ, String::new())),
+        code => Err(io::Error::from_raw_os_error(code as i32)),
+    }
+}
+/// Everything else in the value stays as it is.
+pub fn edit_path(value: &str, old: &[PathBuf], new: Option<&Path>) -> String {
+    let plain = |v: &str| v.trim().trim_matches('"').trim_end_matches('\\').to_lowercase();
+    let old: Vec<_> = old.iter().map(|p| plain(&p.to_string_lossy())).collect();
+    let kept: Vec<_> = value.split(';').filter(|v| !old.contains(&plain(v))).collect();
+    let mut out = kept.join(";");
+    if let Some(new) = new {
+        if !out.is_empty() && !out.ends_with(';') {
+            out.push(';');
+        }
+        out += &new.to_string_lossy();
+    }
+    out
 }
 
 pub struct Real {
@@ -202,6 +233,32 @@ impl System for Real {
         };
         done.map_err(|e| io::Error::other(e.message()))
     }
+    fn on_path(&self, folders: &[PathBuf]) -> bool {
+        user_path().is_ok_and(|(_, v)| edit_path(&v, folders, None) != v)
+    }
+    fn set_path(&self, old: &[PathBuf], new: Option<&Path>) -> io::Result<()> {
+        let (kind, before) = user_path()?;
+        // The value cannot hold a folder with this character.
+        if new.is_some_and(|n| n.to_string_lossy().contains(';')) {
+            return Err(bad());
+        }
+        let after = edit_path(&before, old, new);
+        if after == before {
+            return Ok(());
+        }
+        let value = wide(&after);
+        let name = wide("Environment");
+        // SAFETY: terminated strings; the size is in bytes.
+        unsafe {
+            let code = RegSetKeyValueW(HKEY_CURRENT_USER, name.as_ptr(), wide("Path").as_ptr(), kind, value.as_ptr().cast(), value.len() as u32 * 2);
+            if code != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(code as i32));
+            }
+            // Programs that start from now on see it.
+            SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, name.as_ptr() as isize, SMTO_ABORTIFHUNG, 1000, null_mut());
+        }
+        Ok(())
+    }
     fn reserved(&self) -> Vec<PathBuf> {
         [
             FOLDERID_Windows,
@@ -246,6 +303,11 @@ fn running() -> io::Result<Vec<u32>> {
     }
     Ok(out)
 }
+fn program(id: u32) -> Option<PathBuf> {
+    // SAFETY: no pointers are passed.
+    let p = Handle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id) }).ok()?;
+    image(p.0).ok()
+}
 fn app_alive() -> bool {
     // SAFETY: a terminated name; the handle is closed at once.
     Handle::new(unsafe { OpenMutexW(PROCESS_SYNCHRONIZE, 0, wide(r"Local\P2PLink-Desktop-731bfa89").as_ptr()) }).is_ok()
@@ -258,9 +320,20 @@ fn stop(apps: &[PathBuf]) -> Result<()> {
     let end = Instant::now() + Duration::from_secs(30);
     let mut asked: HashMap<u32, Instant> = HashMap::new();
     let user = user_sid(None)?;
+    let commands: Vec<_> = apps.iter().filter_map(|a| Some(a.parent()?.join(COMMAND))).collect();
     loop {
-        let found = running()?;
-        if found.is_empty() && !app_alive() {
+        let mut found = running()?;
+        // The command line in PATH has the same name. It ends by itself, and
+        // only an installed one is in the way.
+        let mut busy = false;
+        found.retain(|id| match program(*id) {
+            Some(file) if file.ends_with(COMMAND) => {
+                busy |= commands.iter().any(|c| same_path(c, &file));
+                false
+            }
+            _ => true,
+        });
+        if found.is_empty() && !busy && !app_alive() {
             return Ok(());
         }
         if Instant::now() > end {

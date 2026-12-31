@@ -199,6 +199,23 @@ pub fn encode(name: &str) -> String {
         b => format!("%{b:02X}"),
     }).collect()
 }
+/// The name of our domain, or an address. Not a name that somebody else controls,
+/// which a page could use to reach us through the browser of its reader.
+pub fn known_host(head: &Head) -> bool {
+    let host = head.get("host").unwrap_or_default().to_lowercase();
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => &host,
+    };
+    name.parse::<std::net::Ipv4Addr>().is_ok() || name.starts_with('[') && name.ends_with(']')
+        || !name.is_empty() && !name.contains('.') || name.strip_suffix("haha.internal").is_some_and(|n| n.ends_with('.'))
+}
+/// An unread body would make the system cut off the answer.
+pub fn linger(link: &mut TcpStream) {
+    let _ = link.shutdown(std::net::Shutdown::Write);
+    let _ = link.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = io::copy(&mut link.take(1 << 20), &mut io::sink());
+}
 /// For HTML and XML.
 pub fn escape(value: &str) -> String {
     let mut out = String::new();

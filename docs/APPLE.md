@@ -91,6 +91,8 @@ proof  6925a9780bade6d50896b39193e4e5e6977d0b44351c6a2cc262c31fbec85b02
 | 公开链接 | `links/device` |
 | 互传 | `peer` |
 | 更新说明 | `release-notice` |
+| 网页提出的设置 | `tunnel/settings` |
+| 子网、应用连接器、设备锁、证书 | `tunnel/routes`、`tunnel/lock`、`tunnel/certificate` |
 
 字段以 `Windows/client/src/api.rs` 的检查为准。
 
@@ -226,6 +228,8 @@ Then open the WebSocket `/api/tunnel/socket` with `Authorization: Bearer <token>
 | Public links | `links/device` |
 | Transfers | `peer` |
 | Release note | `release-notice` |
+| Settings asked for on the website | `tunnel/settings` |
+| Subnets, app connectors, device lock, certificate | `tunnel/routes`, `tunnel/lock`, `tunnel/certificate` |
 
 The checks in `Windows/client/src/api.rs` define the fields.
 

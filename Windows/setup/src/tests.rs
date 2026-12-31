@@ -4,6 +4,7 @@ use crate::{
     bundle::{self, cached, digest, entry_name, exists, hash_file, pack, parse, Item, Package, CACHE, REMOVER},
     deploy::*,
     files::{link, Repair, Shortcut},
+    real::edit_path,
     sys::nonce,
 };
 use std::{
@@ -38,7 +39,7 @@ fn program() -> Vec<u8> {
     p
 }
 fn package() -> Package {
-    let files = ["hahascale.exe", "wintun.dll", "README.md", "Licenses/a/帮助.txt"].map(|n| (n.to_owned(), format!("sample {n}").repeat(99).into_bytes()));
+    let files = ["hahascale.exe", "wintun.dll", "README.md", "cli/hahascale.exe", "Licenses/a/帮助.txt"].map(|n| (n.to_owned(), format!("sample {n}").repeat(99).into_bytes()));
     Package::read(pack(&program(), env!("CARGO_PKG_VERSION"), &files).unwrap()).unwrap()
 }
 fn version(text: &str) -> Version {
@@ -53,6 +54,8 @@ struct State {
     refuse_stop: bool,
     fail_launch: bool,
     links: u32,
+    path: String,
+    reject_path: bool,
 }
 #[derive(Default)]
 struct Fake(Mutex<State>);
@@ -92,6 +95,18 @@ impl System for Fake {
         let mut s = self.0.lock().unwrap();
         s.links += 1;
         fs::write(link, format!("link {} {}", s.links, app.display()))
+    }
+    fn on_path(&self, folders: &[PathBuf]) -> bool {
+        let path = &self.0.lock().unwrap().path;
+        edit_path(path, folders, None) != *path
+    }
+    fn set_path(&self, old: &[PathBuf], new: Option<&Path>) -> io::Result<()> {
+        let mut s = self.0.lock().unwrap();
+        if s.reject_path {
+            return Err(io::Error::other("rejected"));
+        }
+        s.path = edit_path(&s.path, old, new);
+        Ok(())
     }
     fn reserved(&self) -> Vec<PathBuf> {
         vec![r"C:\Windows".into(), r"C:\Program Files".into()]
@@ -135,7 +150,7 @@ impl Bench {
         self.state(|s| (s.stopped, s.launched) = (vec![], vec![]));
         match action {
             Action::Uninstall => self.d.uninstall_all(plan, &package(), &|_| ()),
-            _ => self.d.install(plan, package(), true, action == Action::Downgrade, &|_| ()),
+            _ => self.d.install(plan, package(), true, true, action == Action::Downgrade, &|_| ()),
         }
     }
     /// Everything recorded for the only entry is on disk, and only that.
@@ -183,7 +198,7 @@ fn next() -> String {
 #[test]
 fn install_repair_and_remove() {
     let b = Bench::new();
-    assert_eq!(b.go(Action::Install).unwrap(), Outcome::default());
+    assert_eq!(b.go(Action::Install).unwrap(), Outcome { path: Some(true), ..Default::default() });
     let first = b.verify(Version::own());
     assert!(b.state(|s| s.launched.is_empty() && s.stopped.is_empty()));
     let (notes, dll) = (first.root.join("Licenses/notes.txt"), first.root.join("wintun.dll"));
@@ -305,6 +320,32 @@ fn a_newer_version_is_repaired_from_its_own_files_or_replaced_on_request() {
     let out = b.go(Action::Downgrade).unwrap();
     assert!(out.restarted && out.kept && !newer.app().exists() && newer.root.join("mine.txt").exists());
     b.verify(Version::own());
+}
+#[test]
+fn the_command_is_on_path_only_when_asked() {
+    let b = Bench::new();
+    let own = r"C:\Tools\;%USERPROFILE%\bin;;";
+    b.state(|s| s.path = own.into());
+    let install = |path: bool| b.d.install(&b.d.detect().unwrap(), package(), true, path, false, &|_| ()).unwrap();
+    assert_eq!((install(false).path, b.d.had_path(), b.state(|s| s.path == own)), (None, false, true));
+    assert_eq!((install(true).path, b.d.had_path()), (Some(true), true));
+    let cli = |e: &Entry| format!("{own}{}", e.cli().display());
+    assert_eq!(b.state(|s| s.path.clone()), cli(&b.only()));
+    // An update replaces the folder of the old version.
+    let old = b.rename("1.9.9");
+    b.state(|s| s.path = format!("{}\\;C:\\more", cli(&old).to_uppercase()));
+    assert!(b.d.had_path());
+    install(true);
+    assert_eq!(b.state(|s| s.path.clone()), format!("{};C:\\more;{}", &own.to_uppercase()[..own.len() - 1], b.only().cli().display()));
+    b.state(|s| s.reject_path = true);
+    assert_eq!(install(false).path, Some(false));
+    b.state(|s| s.reject_path = false);
+    b.go(Action::Uninstall).unwrap();
+    b.gone();
+    assert_eq!(b.state(|s| s.path.clone()), format!("{};C:\\more", &own.to_uppercase()[..own.len() - 1]));
+    assert_eq!(edit_path("", &[], Some(Path::new(r"C:\x"))), r"C:\x");
+    // The real value can be read. It is not changed here.
+    assert!(!crate::real::Real { programs: b.at("apps") }.on_path(&[b.at("apps")]) && crate::real::user_path().is_ok());
 }
 #[test]
 fn the_place_is_chosen_with_care() {

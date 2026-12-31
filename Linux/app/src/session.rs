@@ -347,6 +347,10 @@ impl Session {
         for line in lines {
             open += &format!("KNOWN\t{}\n", line.replace(' ', "\t"));
         }
+        // From the first packet on, not only once the server has answered again.
+        for line in core::lock_lines(&core::locking(&account)?.0) {
+            open += &(line + "\n");
+        }
         open += &format!("OPEN\t{token}\t{id}\t{ip}");
         lock(&run.m).keys = Some(keys);
         self.launch(run, open, ip)?;

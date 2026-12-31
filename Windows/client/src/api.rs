@@ -6,13 +6,13 @@ use crate::{
     json::{object, Json},
     lang::{english, l},
     store::{is_token, ticks, Login, CONNECT, SITE},
-    sys,
+    sys::{self, lock},
 };
 use std::{
     io,
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
-        Condvar, Mutex, MutexGuard,
+        Condvar, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -21,9 +21,6 @@ use std::{
 pub type Res<T> = Result<T, String>;
 pub fn invalid() -> String {
     l("控制端响应无效，请核对服务地址与版本。", "Invalid server response. Check the address and server version.").into()
-}
-pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 const COOKIE: &str = "__Host-p2plink";
 const LIMIT: usize = 16 * 1024 * 1024;
@@ -600,14 +597,17 @@ pub fn ports(raw: &str) -> Res<String> {
 #[derive(Clone, Default)]
 pub struct Release {
     pub version: (u32, u32, u32),
+    /// Where its files are. The pictures of the tests have none.
+    pub found: Option<crate::update::Found>,
     pub words: [String; 2],
 }
 /// The latest published version, without any account data in the request.
-pub fn latest_release() -> Option<Release> {
-    let version = release(&public("/releases.json")?)?;
+pub fn latest_release(source: hahascale_serve::release::Source) -> Option<Release> {
+    let found = crate::update::look(source, None)?;
+    let version = found.numbers();
     let newer = Some(version) > self::version(VERSION);
     let words = if newer { public("/api/release-notice").and_then(|v| words(&v)) } else { None };
-    Some(Release { version, words: words.unwrap_or_default() })
+    Some(Release { version, found: Some(found), words: words.unwrap_or_default() })
 }
 fn public(path: &str) -> Option<String> {
     let to = http::Target { host: SITE.strip_prefix("https://")?, port: 443, secure: true };
@@ -620,14 +620,6 @@ fn words(text: &str) -> Option<[String; 2]> {
     let own = root.get("windows");
     let (zh, en) = (own.str("zh"), own.str("en"));
     Some([if zh.is_empty() { en } else { zh }.into(), if en.is_empty() { zh } else { en }.into()])
-}
-fn release(text: &str) -> Option<(u32, u32, u32)> {
-    let root = Json::parse(text)?;
-    let windows = root.get("windows");
-    if root.get("schema").int() != Some(1) || windows.get("files").list().is_none() {
-        return None;
-    }
-    version(windows.str("latest"))
 }
 pub fn version(text: &str) -> Option<(u32, u32, u32)> {
     let v: Vec<u32> = text.split('.').map(|p| p.parse().ok()).collect::<Option<_>>()?;
@@ -652,7 +644,7 @@ pub mod tests {
             let heads: Vec<_> = c.headers.iter().map(|(a, b)| format!("{a}: {b}")).collect();
             lock(&log).push(format!("{} {path} {} | {}", c.method, c.body.unwrap_or(""), heads.join("; ")));
             let (status, text, line) = f(path, c.body.unwrap_or(""));
-            Ok(http::Reply { status, body: text.into(), cookies: if line.is_empty() { vec![] } else { vec![line] } })
+            Ok(http::Reply { status, body: text.into(), cookies: if line.is_empty() { vec![] } else { vec![line] }, location: String::new() })
         }));
         (api, seen)
     }
@@ -752,10 +744,6 @@ pub mod tests {
         }
         for bad in [format!("https://evil.test/#/invite/{token}"), format!("{SITE}.evil/#/invite/{token}"), format!("{SITE}/#/invite/x")] {
             assert!(invite(&bad).is_err());
-        }
-        assert_eq!(release(r#"{"schema":1,"windows":{"latest":"1.9.16","files":[]}}"#), Some((1, 9, 16)));
-        for bad in [r#"{"schema":2,"windows":{"latest":"1.9.16","files":[]}}"#, r#"{"schema":1,"windows":{"latest":"1.09.6","files":[]}}"#, r#"{"schema":1}"#] {
-            assert_eq!(release(bad), None);
         }
         let both = |zh: &str, en: &str| Some([zh.to_string(), en.to_string()]);
         assert_eq!(words(r#"{"windows":{"zh":"请更新","en":""},"linux":{"zh":"x","en":"x"}}"#), both("请更新", "请更新"));

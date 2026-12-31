@@ -25,7 +25,7 @@ final class MeshHome {
     private TextView title,hint,background;
     private ExitPanel exit;
     private Switch control;
-    private boolean foreground,pendingRefresh,wasActive;
+    private boolean foreground,pendingRefresh,wasActive,asked;
     private String shown="";
     private final Runnable tick=new Runnable(){
         public void run(){
@@ -35,6 +35,7 @@ final class MeshHome {
             if(pendingRefresh&&!ui.busy&&ui.tab==Shell.DEVICES&&ui.account!=null&&ui.modal==null){
                 pendingRefresh=false;ui.reload();
             }
+            ask();
             if(ui instanceof DevicePanel)((DevicePanel)ui).pollPresence();
             main.postDelayed(this,900);
         }
@@ -42,7 +43,22 @@ final class MeshHome {
     MeshHome(Shell s){ui=s;}
     void resume(){
         if(background!=null)background.setText(backgroundLabel());
-        foreground=true;main.removeCallbacks(tick);main.post(tick);
+        foreground=true;asked=false;main.removeCallbacks(tick);main.post(tick);
+    }
+    /** A request of the user center that needs an answer here. A closed question returns with the app. */
+    private void ask(){
+        Api api=ui.api;
+        if(api==null||ui.account==null){asked=false;return;}
+        String question=MeshVpn.asked(api);
+        if(question==null){asked=false;return;}
+        if(asked||ui.modal!=null)return;
+        asked=true;
+        ui.sheet(DEVICE_SETTINGS.t(),body->{
+            ui.gap(body,8);body.addView(ui.txt(question,15,ui.muted,false));ui.gap(body,16);
+            body.addView(ui.button(ALLOW.t(),true,()->{ui.close();MeshVpn.answer(api,true);}));
+            ui.gap(body,9);
+            body.addView(ui.button(REFUSE.t(),false,()->{ui.close();MeshVpn.answer(api,false);}));
+        });
     }
     boolean inForeground(){return foreground;}
     void pause(){

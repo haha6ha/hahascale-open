@@ -72,6 +72,13 @@ fn with(text: &str, names: &[(String, String)], host: &str) -> String {
     let own = label(host).unwrap_or_default();
     out += &format!("{BEGIN}\n");
     for (name, ip) in names {
+        // A whole name, of a certificate or of a site behind another device.
+        if name.contains('.') {
+            if !taken.contains(name) {
+                out += &format!("{ip} {name}\n");
+            }
+            continue;
+        }
         out += ip;
         let ascii = encoded(name).unwrap_or_else(|| name.clone());
         // Not every program changes other letters to the ASCII form before it looks here.
@@ -136,6 +143,9 @@ mod tests {
         assert_eq!(with(&new, &names, "me"), new);
         assert_eq!(without(&new), format!("{old}\n"));
         assert_eq!(with(old, &[], "me"), old);
+        let whole = [("nas.example.com".to_string(), "10.203.0.4".to_string()), ("printer.example.com".into(), "10.203.0.5".into())];
+        let old = "192.168.1.9 printer.example.com\n";
+        assert_eq!(with(old, &whole, "me"), format!("{old}{BEGIN}\n10.203.0.4 nas.example.com\n{END}\n"));
         assert!(with("", &[("中国".into(), "10.203.0.4".into())], "me").contains("10.203.0.4 xn--fiqs8s.haha.internal xn--fiqs8s 中国.haha.internal 中国\n"));
     }
 }

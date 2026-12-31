@@ -1,6 +1,6 @@
 //! The settings and services beside the connection itself: subnets, names, ssh, shared ports and folders.
 use crate::{
-    api::{address, latest_release, lock, Control, Device, VERSION},
+    api::{address, latest_release, lock, Control, Device, HOST, VERSION},
     door::Door,
     drive, firewall, names, panel,
     peer::{self, Friends},
@@ -11,6 +11,8 @@ use crate::{
     text::{self, L},
     tls,
 };
+use hahascale_links::Store;
+use hahascale_serve::{apps::{self, App, Connector}, drive as shared};
 use serde_json::{json, Map, Value};
 use std::{
     collections::BTreeMap,
@@ -65,6 +67,9 @@ pub struct Extras {
     /// Approved in the user center.
     provide: Vec<Net>,
     via: Vec<(Net, std::net::Ipv4Addr)>,
+    /// Sites that the other devices reach through this one, and those that it reaches through them.
+    connector: Connector,
+    apps: Vec<App>,
     // Others
     hosts: bool,
     listed: Vec<(String, String)>,
@@ -76,6 +81,8 @@ pub struct Extras {
     /// Who may sign in, or false while that is not known.
     ssh_rules: Arc<Mutex<Value>>,
     certificate: Certificate,
+    /// Certificates of a public authority.
+    pub store: Store,
     opened: (Vec<u16>, Vec<u16>),
     problems: BTreeMap<&'static str, String>,
     pub latest: Arc<Mutex<Option<String>>>,
@@ -119,6 +126,8 @@ impl Extras {
             refused: Vec::new(),
             provide: Vec::new(),
             via: Vec::new(),
+            connector: Connector::default(),
+            apps: Vec::new(),
             hosts: true, // A killed service may have left them.
             listed: Vec::new(),
             config: Arc::new(Mutex::new(read("serve"))),
@@ -128,6 +137,7 @@ impl Extras {
             ssh: None,
             ssh_rules: Arc::new(Mutex::new(false.into())),
             certificate: Certificate::default(),
+            store: Store::new(&folder.join("certificates")),
             opened: Default::default(),
             problems: BTreeMap::new(),
             latest: Arc::default(),
@@ -156,8 +166,12 @@ impl Extras {
     pub fn netfilter(&self) -> &str {
         self.values.get("netfilter-mode").and_then(Value::as_str).unwrap_or("on")
     }
-    fn offered(&self) -> Vec<String> {
+    pub fn offered(&self) -> Vec<String> {
         self.values.get("advertise-routes").and_then(Value::as_array).into_iter().flatten().filter_map(|v| v.as_str().map(Into::into)).collect()
+    }
+    /// The sites of --advertise-connector.
+    pub fn sites(&self) -> Vec<String> {
+        self.values.get("advertise-connector").and_then(Value::as_array).into_iter().flatten().filter_map(|v| v.as_str().map(Into::into)).collect()
     }
     /// Check every value before the first one changes.
     pub fn change(&mut self, request: &Value) -> Result<(), String> {
@@ -179,6 +193,10 @@ impl Extras {
                 if list.len() > 16 {
                     return Err(L("最多 16 个子网。", "Use up to 16 subnets.").into());
                 }
+            } else if let ("advertise-connector", Some(list)) = (name.as_str(), value.as_array()) {
+                let text = list.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",");
+                values.insert(name.clone(), apps::parse(&text)?.into());
+                continue;
             } else {
                 return Err(say!("设置无效：{}", "Invalid setting: {}", name));
             }
@@ -210,10 +228,10 @@ impl Extras {
         }
         self.user = api.map(Control::username).unwrap_or_default();
         *lock(&self.names) = rows.to_vec();
-        self.set_names(rows);
         self.set_certificate(rows);
         self.open_doors();
         self.set_routes(rows, api, shields);
+        self.set_names(rows);
         self.open_firewall(shields);
         self.look_for_update();
     }
@@ -225,6 +243,8 @@ impl Extras {
         *lock(&self.ssh_rules) = false.into();
         self.provide.clear();
         self.via.clear();
+        self.apps.clear();
+        self.connector.set(&[]);
         self.revision = None;
         self.subnet_state = "off";
         if std::mem::take(&mut self.hosts) {
@@ -237,7 +257,7 @@ impl Extras {
         self.problems.clear();
         self.ip.clear();
     }
-    fn note(&mut self, name: &'static str, problem: Option<String>) {
+    pub fn note(&mut self, name: &'static str, problem: Option<String>) {
         match problem {
             Some(text) => self.problems.insert(name, text),
             None => self.problems.remove(name),
@@ -246,6 +266,9 @@ impl Extras {
     fn set_names(&mut self, rows: &[Device]) {
         let wanted = self.on("accept-dns");
         self.listed = names::list(rows);
+        // The whole names of certificates, and sites behind other devices.
+        self.listed.extend(rows.iter().filter(|d| !d.cert_name.is_empty() && address(&d.ip)).map(|d| (d.cert_name.clone(), d.ip.clone())));
+        self.listed.extend(self.apps.iter().flat_map(|a| a.ips.iter().map(|ip| (a.domain.clone(), ip.to_string()))));
         let path = Path::new(names::FILE);
         let done = if wanted {
             self.hosts = true;
@@ -262,8 +285,11 @@ impl Extras {
             return;
         }
         let names = names::own(rows, &self.ip);
-        if !now.as_ref().is_some_and(|c| c.fits(&names)) {
-            *now = tls::Identity::load(&self.folder, &names);
+        let public = rows.iter().find(|d| d.ip == self.ip).map(|d| d.cert_name.as_str()).and_then(|n| Some((n, self.store.load(n)?)));
+        if !now.as_ref().is_some_and(|c| c.fits(&names, public.as_ref().map(|p| p.0))) {
+            let saved = text::read(&self.folder, "serve-cert", 1 << 16);
+            *now = tls::Identity::load(saved.as_deref(), &names, public)
+                .filter(|(_, new)| new.is_none() || text::write(&self.folder, "serve-cert", new.as_deref())).map(|(one, _)| one);
         }
     }
     fn addresses(&self) -> Vec<IpAddr> {
@@ -357,11 +383,13 @@ impl Extras {
             route::clean();
         }
         let (offered, accept) = (self.offered(), self.on("accept-routes"));
+        let sites = if shields { Vec::new() } else { self.sites() };
+        self.connector.set(&sites);
         let posture = self.on("report-posture").then(serial).flatten();
         self.note("report-posture", (self.on("report-posture") && posture.is_none())
             .then(|| L("这台电脑没有可读取的序列号。", "This computer has no serial number that can be read.").into()));
         // The same answer has the rules for ssh.
-        let idle = offered.is_empty() && !accept && !self.on("ssh") && posture.is_none();
+        let idle = offered.is_empty() && sites.is_empty() && !accept && !self.on("ssh") && posture.is_none();
         let me = rows.iter().find(|d| d.ip == self.ip);
         // Once more after the last setting was turned off, so that the server forgets it.
         if idle && self.revision.is_none() {
@@ -375,7 +403,7 @@ impl Extras {
         for _ in 0..2 {
             let state = if shields || last { "off" } else { self.subnet_state };
             let body = json!({"deviceId": me.id, "revision": self.revision, "exitSupported": false, "subnetSupported": true,
-                              "exitState": "unsupported", "subnetState": state, "advertise": offered, "posture": posture});
+                              "exitState": "unsupported", "subnetState": state, "advertise": offered, "posture": posture, "apps": self.connector.list()});
             let reply = match api.call("tunnel/routes", Some(&body), true) {
                 Ok(reply) => reply,
                 // The last answer stays in use. Approvals end with the account or connection anyway.
@@ -387,6 +415,7 @@ impl Extras {
             self.provide = list("subnets").iter().filter_map(|v| v.as_str()).filter(|v| offered.iter().any(|o| o == v)).filter_map(Net::parse).collect();
             self.via = list("peers").iter().filter(|_| accept)
                 .filter_map(|v| Some((Net::parse(v["cidr"].as_str()?)?, v["ip"].as_str().filter(|ip| address(ip))?.parse().ok()?))).collect();
+            self.apps = if accept { apps::read(&reply, &sites, HOST) } else { Vec::new() };
             let revision = reply["revision"].as_str().map(Into::into);
             problem = self.apply_routes(shields);
             let state = if problem.is_some() { "failed" } else if shields || offered.is_empty() { "off" } else if self.provide.is_empty() { "waiting" } else { "on" };
@@ -402,13 +431,16 @@ impl Extras {
         self.note("routes", problem);
     }
     fn apply_routes(&mut self, shields: bool) -> Option<String> {
-        let provide = if shields { Vec::new() } else { self.provide.clone() };
+        let mut provide = if shields { Vec::new() } else { self.provide.clone() };
+        provide.extend(self.connector.nets().into_iter().filter_map(Net::site));
+        let mut via = self.via.clone();
+        via.extend(apps::ways(&self.apps).into_iter().filter_map(|(net, ip)| Some((Net::site(net)?, ip))));
         let Ok(me) = self.ip.parse() else { return None };
-        if provide.is_empty() && self.via.is_empty() {
+        if provide.is_empty() && via.is_empty() {
             self.router = None;
             return None;
         }
-        let plan = Plan { me, provide, via: self.via.clone(), hide: self.on("snat-subnet-routes"), stateful: self.on("stateful-filtering") };
+        let plan = Plan { me, provide, via, hide: self.on("snat-subnet-routes"), stateful: self.on("stateful-filtering") };
         let failed = || L("无法设置子网路由。需要 iproute2，以及 iptables 或 nftables。", "Could not set up the subnets. This needs iproute2, and iptables or nftables.").to_string();
         if let Some(router) = self.router.as_mut().filter(|r| r.me() == me) {
             if router.change(&plan) {
@@ -440,7 +472,7 @@ impl Extras {
         let latest = self.latest.clone();
         *lock(&latest) = Some(VERSION.into());
         thread::spawn(move || {
-            if let Some(Some(found)) = latest_release() {
+            if let Some(Some(found)) = latest_release(Default::default()) {
                 *lock(&latest) = Some(found);
             }
         });
@@ -449,7 +481,7 @@ impl Extras {
     // -- commands ------------------------------------------------------------
     pub fn serve(&mut self, request: &Value, uid: u32) -> Result<(), String> {
         let mut config = lock(&self.config).clone();
-        serve::change(&mut config, request, uid)?;
+        serve::change(&mut config, request, Some(uid))?;
         // An entry that ends with its command must not return after a restart.
         if request["hold"] != true && !text::write(&self.folder, "serve", Some(&Value::from(config.clone()).to_string())) {
             return Err(L("无法保存设置。", "Could not save the setting.").into());
@@ -469,33 +501,32 @@ impl Extras {
     }
     pub fn share(&mut self, request: &Value, uid: u32) -> Result<(), String> {
         let mut shares = drive::shares(&self.folder);
-        let name = request["name"].as_str().unwrap_or_default();
-        let missing = || say!("没有这个共享：{}", "No such share: {}", name);
-        let mine = |row: &Value| uid == 0 || row["uid"] == uid;
-        if shares.get(name).is_some_and(|row| !mine(row)) {
-            return Err(L("这是其他用户的共享，请加 sudo。", "Another user shares this. Use sudo.").into());
-        }
-        if request["remove"] == true {
-            shares.remove(name).ok_or_else(missing)?;
-        } else if let Some(new) = request["rename"].as_str() {
-            if !drive::good_name(new) || shares.contains_key(new) {
-                return Err(say!("名称无效或已存在：{}", "This name is invalid or taken: {}", new));
-            }
-            let row = shares.remove(name).ok_or_else(missing)?;
-            shares.insert(new.into(), row);
-        } else {
-            let path = request["path"].as_str().filter(|p| p.starts_with('/')).unwrap_or_default();
-            if !drive::good_name(name) {
-                return Err(L("共享名最多 64 个字符，不能以点开头，也不能含有 / \\ : * ? \" < > |。", "A share name has up to 64 characters, no dot at the start, and none of / \\ : * ? \" < > |.").into());
-            }
-            if path.is_empty() || shares.len() >= 64 {
-                return Err(L("参数无效。", "Invalid arguments.").into());
-            }
-            let owner = request["owner"].as_u64().and_then(|u| u32::try_from(u).ok()).filter(|_| uid == 0).unwrap_or(uid);
-            shares.insert(name.into(), json!({"path": path, "uid": owner}));
-        }
+        shared::change(&mut shares, request, Some(uid))?;
+        self.save_shares(shares)
+    }
+    fn save_shares(&self, shares: shared::Shares) -> Result<(), String> {
         let raw = (!shares.is_empty()).then(|| Value::from(shares).to_string());
         if text::write(&self.folder, "drive", raw.as_deref()) { Ok(()) } else { Err(L("无法保存设置。", "Could not save the setting.").into()) }
+    }
+    /// The lists "serve" and "drive" as the user center shows them.
+    pub fn items(&self, name: &str) -> Vec<Value> {
+        if name == "serve" { serve::list(&lock(&self.config)) } else { shared::items(&drive::shares(&self.folder)) }
+    }
+    /// What such a list from the user center would open.
+    pub fn added(&self, name: &str, wanted: &[Value]) -> Vec<String> {
+        if name == "serve" { serve::added(&lock(&self.config), wanted) } else { shared::added(&drive::shares(&self.folder), wanted) }
+    }
+    /// uid is the user who reads the new folders.
+    pub fn take(&mut self, name: &str, wanted: &[Value], uid: u32) -> Result<(), String> {
+        if name == "drive" {
+            return self.save_shares(shared::wanted(&drive::shares(&self.folder), wanted, Some(uid))?);
+        }
+        let config = serve::wanted(&lock(&self.config), wanted, Some(uid))?;
+        if !text::write(&self.folder, "serve", Some(&Value::from(config.clone()).to_string())) {
+            return Err(L("无法保存设置。", "Could not save the setting.").into());
+        }
+        *lock(&self.config) = config;
+        Ok(())
     }
     pub fn status(&self) -> Value {
         let approved = |cidr: &str| self.provide.iter().any(|n| n.to_string() == cidr);
@@ -512,6 +543,8 @@ impl Extras {
         }
         all["netfilter-mode"] = self.netfilter().into();
         all["certificate"] = lock(&self.certificate).as_ref().map_or(Value::Null, |c| json!({"names": c.names, "sha256": c.fingerprint}));
+        all["advertise-connector"] = self.sites().into();
+        all["apps"] = json!({"own": self.connector.list(), "used": self.apps.iter().map(|a| json!({"domain": a.domain, "ips": a.ips.iter().map(ToString::to_string).collect::<Vec<_>>(), "ip": a.via.to_string()})).collect::<Vec<_>>()});
         let latest = lock(&self.latest).clone().filter(|v| v != VERSION);
         all["update"] = latest.map_or(Value::Null, Into::into);
         all

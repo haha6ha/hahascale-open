@@ -64,6 +64,7 @@ struct Link {
     id: Id,
     key: Key,
     tunnel: Tunn,
+    grant: Vec<u8>,
     rules: Rules,
     flows: HashMap<Flow, u64>,
 }
@@ -156,6 +157,9 @@ pub struct Secure {
     known: HashMap<Id, Key>,
     fresh: VecDeque<(Id, Key)>,
     refused: HashMap<u16, Vec<u8>>, // the grant with the new key
+    /// The devices that a signing device of the account signed, once the account has a lock.
+    signed: Option<HashMap<Id, Key>>,
+    unsigned: HashMap<u16, Vec<u8>>, // the grant without a signature
     index: u32,
     next: u64,
 }
@@ -169,6 +173,8 @@ impl Secure {
             known: known.into_iter().collect(),
             fresh: VecDeque::new(),
             refused: HashMap::new(),
+            signed: None,
+            unsigned: HashMap::new(),
             index: 0,
             next: 0,
         }
@@ -187,6 +193,20 @@ impl Secure {
             self.control(&grant);
         }
     }
+    /// Only these devices from now on, or all of them. Nothing is exchanged with the others,
+    /// whatever the controller says.
+    pub fn lock(&mut self, signed: Option<HashMap<Id, Key>>) {
+        self.signed = signed;
+        let mut again: Vec<_> = std::mem::take(&mut self.unsigned).into_values().collect();
+        again.extend(self.links.values().map(|l| l.grant.clone()));
+        for grant in again {
+            self.control(&grant);
+        }
+    }
+    /// Devices without a signature that count as absent.
+    pub fn unsigned(&self) -> Vec<u16> {
+        self.unsigned.keys().copied().collect()
+    }
     pub fn ready(&self) -> Vec<u16> {
         self.links.keys().copied().collect()
     }
@@ -203,6 +223,7 @@ impl Secure {
             let slot = word(p, 5);
             self.links.remove(&slot);
             self.refused.remove(&slot);
+            self.unsigned.remove(&slot);
             return;
         }
         if p.len() < 58 || p[4] != 30 {
@@ -226,6 +247,13 @@ impl Secure {
             self.links.remove(&slot);
             return;
         }
+        self.unsigned.remove(&slot);
+        if self.signed.as_ref().is_some_and(|s| s.get(&id) != Some(&key)) {
+            self.links.remove(&slot);
+            self.refused.remove(&slot);
+            self.unsigned.insert(slot, p.to_vec());
+            return;
+        }
         if self.known.get(&id).is_some_and(|k| *k != key) {
             self.links.remove(&slot);
             self.refused.insert(slot, p.to_vec());
@@ -241,6 +269,7 @@ impl Secure {
         };
         if let Some(link) = self.links.get_mut(&slot).filter(|l| l.id == id && l.key == key) {
             link.rules = rules;
+            link.grant = p.to_vec();
             return;
         }
         if self.links.len() >= MAX_PEERS && !self.links.contains_key(&slot) {
@@ -258,6 +287,7 @@ impl Secure {
                 key,
                 tunnel,
                 rules,
+                grant: p.to_vec(),
                 flows: HashMap::new(),
             },
         );
@@ -487,6 +517,29 @@ mod tests {
         assert_eq!(pass(&mut a, &mut b, &p, 1), vec![p]);
         assert_eq!(a.code(2).unwrap(), b.code(1).unwrap());
         assert_eq!(a.code(2).unwrap().len(), 47);
+    }
+    #[test]
+    fn a_lock_shuts_out_devices_without_a_signature() {
+        let (mut a, mut b) = pair(3, &[]);
+        let p = packet(1, 2, 17, 4000, 53, 0);
+        assert_eq!(pass(&mut a, &mut b, &p, 0).len(), 1);
+        let (id, key) = ([1; 12], public_key(&[1; 32]));
+        b.lock(Some(HashMap::from([(id, public_key(&[3; 32]))])));
+        assert!(b.ready().is_empty() && b.unsigned() == [1]);
+        assert!(pass(&mut a, &mut b, &p, 1).is_empty() && b.seal(1, &packet(2, 1, 17, 1, 2, 0), true, 1).is_none());
+        // Whatever the controller sends again.
+        b.control(&grant(1, 1, &key, 7, &[]));
+        assert!(b.ready().is_empty());
+        b.lock(Some(HashMap::from([(id, key)])));
+        assert!(b.ready() == [1] && b.unsigned().is_empty());
+        b.lock(Some(HashMap::from([(id, key)])));
+        b.lock(Some(HashMap::new()));
+        b.lock(None);
+        assert_eq!(b.ready(), [1]);
+        b.lock(Some(HashMap::new()));
+        b.control(&[b"HDP1\x1f".as_slice(), &[0, 1]].concat());
+        b.lock(None);
+        assert!(b.ready().is_empty());
     }
     #[test]
     fn altered_repeated_and_foreign_messages_are_refused() {

@@ -3,17 +3,19 @@
 //! One thread owns the connection and takes jobs from a queue. Each client of the socket has its own thread.
 use crate::{
     adapter::{self, Adapter},
-    api::{address, lock, problem, Device, Fail, Flag, Login, VERSION},
+    api::{address, lock, problem, Control, Device, Fail, Flag, Login, HOST, VERSION},
     core::{self, Check, ExitDirectory, ExitSelection},
-    extras::Extras,
+    extras::{Extras, SWITCHES},
     funnel::Funnel,
     say,
     peer::{self, Friends, Inbox},
+    remote::{Remote, LISTS},
     session::{self, Event, Session},
     system::send_descriptor,
     shields,
     text::{self, is_hex, L},
 };
+use hahascale_serve::{cert::{self, Keeper}, lock::{self as locks, Lock, Signer}, release::Source};
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
@@ -46,8 +48,8 @@ const LINE: usize = 16384;
 const INBOX: &str = "inbox";
 /// Any local user may ask for these.
 const OPEN: [&str; 3] = ["status", "ping", "exits"];
-const COMMANDS: [&str; 14] = [
-    "up", "set", "down", "logout", "switch", "forget", "adopt", "login", "take", "serve", "drive", "policy", "trust", "funnel",
+const COMMANDS: [&str; 18] = [
+    "up", "set", "down", "logout", "switch", "forget", "adopt", "login", "take", "serve", "drive", "policy", "trust", "funnel", "approve", "lock", "cert", "update",
 ];
 
 /// The socket. Tests put it elsewhere.
@@ -166,6 +168,8 @@ struct Shared {
     operator: AtomicU32,
     /// While the loop connects, it cannot answer: who waits for the browser, and the status until then.
     login: Mutex<Option<(Option<Arc<Client>>, Value)>>,
+    /// An update is on its way. It ends by starting this service again.
+    updating: AtomicBool,
 }
 impl Shared {
     fn job(&self, job: impl FnOnce(&mut Service) + Send + 'static) {
@@ -214,6 +218,11 @@ struct Service {
     friends: Friends,
     extras: Extras,
     funnel: Funnel,
+    remote: Remote,
+    keeper: Keeper,
+    /// The lock of the connected account, with the mark that the server gave for it.
+    locked: Option<(Lock, Signer)>,
+    lock_mark: String,
     /// Entries of "serve" that end with the command that made them, and the ones that they replaced.
     borrowed: Vec<(Arc<Client>, Value)>,
     /// Signs in once, without a browser.
@@ -246,6 +255,16 @@ struct Service {
     finding: Vec<(Arc<Client>, HashSet<String>)>,
 }
 
+/// For the parts that the systems share.
+fn asking(api: &Control) -> impl Fn(&str, &Value) -> Result<Value, String> + '_ {
+    |path, body| api.call(path, Some(body), true).map_err(reason)
+}
+fn reason(fail: Fail) -> String {
+    match fail {
+        Fail::Problem(text) => text,
+        Fail::Canceled => L("已取消。", "Canceled.").into(),
+    }
+}
 fn not_now() -> String {
     L("暂时无法连接。", "Unable to connect.").into()
 }
@@ -264,6 +283,7 @@ impl Service {
         let friends = Friends::default();
         let extras = Extras::new(&folder, friends.clone());
         let funnel = Funnel::new(&folder);
+        let remote = Remote::new(&folder);
         let [shields, auto_update] = ["shields", "auto-update"].map(|name| text::read(&folder, name, 8).is_some());
         Self {
             session: open_session(&shared, &engine, &folder, 0),
@@ -276,6 +296,10 @@ impl Service {
             friends,
             extras,
             funnel,
+            remote,
+            keeper: Keeper::default(),
+            locked: None,
+            lock_mark: String::new(),
             borrowed: Vec::new(),
             key: None,
             want_adapter: always,
@@ -382,6 +406,8 @@ impl Service {
             return Err(e);
         }
         self.phase = Phase::On;
+        self.remote.fresh();
+        (self.locked, self.lock_mark) = (core::locking(&self.account()).ok(), String::new());
         self.note.clear();
         if self.wanted.is_none() {
             let binding = self.session.binding().unwrap_or_default();
@@ -559,8 +585,99 @@ impl Service {
     fn sync_extras(&mut self) {
         if self.adapter.is_some() && self.phase == Phase::On {
             let (ip, api) = (self.session.ip(), self.session.api());
+            self.sync_certificate();
             self.extras.sync(&ip, &self.rows, api.as_deref(), self.shields);
+            self.extras.note("cert", self.keeper.problem());
         }
+    }
+    fn own_row(&self) -> Option<&Device> {
+        let ip = self.session.ip();
+        self.rows.iter().find(|d| d.ip == ip)
+    }
+    /// Orders or renews the certificate of a public authority, if this device has a name for one.
+    fn sync_certificate(&mut self) {
+        let Some((id, name)) = self.own_row().map(|d| (d.id.clone(), d.cert_name.clone())) else { return };
+        let Some(api) = self.session.api() else { return };
+        let (store, shared, label) = (hahascale_links::Store::new(&self.folder.join("certificates")), self.shared.clone(), name.clone());
+        let order = move || cert::obtain(&asking(&api), &id, HOST, &label, &store).map(drop);
+        self.keeper.check(&self.extras.store, &name, order, move |_| shared.job(Service::sync_extras));
+    }
+    fn claim_name(&mut self, label: &str) -> Result<Option<String>, Fail> {
+        let (Some(id), Some(api)) = (self.own_row().map(|d| d.id.clone()), self.session.api()) else { return Err(Fail::Problem(not_now())) };
+        let name = cert::claim(&asking(&api), &id, HOST, label).map_err(Fail::Problem)?;
+        for d in self.rows.iter_mut().filter(|d| d.id == id) {
+            d.cert_name = name.clone().unwrap_or_default();
+        }
+        Ok(name)
+    }
+    /// The name of this device, a new one, or none. The order takes minutes, so it does not run here.
+    fn cert(&mut self, client: &Arc<Client>, request: &Value) -> Done {
+        self.need_connection()?;
+        let name = match request["name"].as_str() {
+            Some(label) => self.claim_name(label)?,
+            None => self.own_row().map(|d| d.cert_name.clone()).filter(|n| !n.is_empty()),
+        };
+        if request["name"] == "" || request["look"] == true {
+            self.sync_extras();
+            client.done(json!({ "name": name }));
+            return Ok(());
+        }
+        let Some(name) = name else {
+            return problem(L("还没有证书名称。例如 hahascale cert nas。", "There is no name yet. Try hahascale cert nas."));
+        };
+        let (Some(id), Some(api)) = (self.own_row().map(|d| d.id.clone()), self.session.api()) else { return problem(not_now()) };
+        client.say(json!({ "name": name }));
+        let (store, shared, client) = (hahascale_links::Store::new(&self.folder.join("certificates")), self.shared.clone(), client.clone());
+        thread::spawn(move || {
+            let good = store.load(&name).is_some_and(|r| r.renew > hahascale_links::now());
+            let result = if good { Ok(()) } else { cert::obtain(&asking(&api), &id, HOST, &name, &store).map(drop) };
+            match result.map(|()| store.export(&name)) {
+                Ok(Some((chain, key))) => client.done(json!({"name": name, "certificate": chain, "key": key})),
+                Ok(None) => client.refuse(L("无法读取证书。", "Could not read the certificate.")),
+                Err(e) => client.refuse(&e),
+            }
+            shared.job(Service::sync_extras);
+        });
+        Ok(())
+    }
+
+    // -- the lock --------------------------------------------------------------
+    /// Asks for the lock again when the server says that it changed. What this computer knows stays in use otherwise.
+    fn sync_lock(&mut self) {
+        let Some((id, mark)) = self.own_row().map(|d| (d.id.clone(), d.lock.clone())) else { return };
+        let (Some(api), Some((lock, _))) = (self.session.api(), &mut self.locked) else { return };
+        if mark == self.lock_mark {
+            return;
+        }
+        let result = lock.refresh(&asking(&api), &id);
+        if result.is_ok() {
+            self.lock_mark = mark;
+            self.use_lock();
+        }
+        self.extras.note("lock", result.err());
+    }
+    fn use_lock(&mut self) {
+        let Some((lock, _)) = &self.locked else { return };
+        if !core::save_lock(&self.account(), lock) {
+            self.say_note(L("无法保存设备锁。", "Could not save the lock."));
+        }
+        for line in core::lock_lines(self.locked.as_ref().map_or(&Lock::default(), |l| &l.0)) {
+            if self.session.send(&line).is_err() {
+                self.lock_mark.clear(); // The next poll sends it again.
+                return;
+            }
+        }
+    }
+    fn lock(&mut self, client: &Arc<Client>, request: &Value) -> Done {
+        self.need_connection()?;
+        let key = core::keys(&self.account())?.public();
+        let (Some(id), Some(api)) = (self.own_row().map(|d| d.id.clone()), self.session.api()) else { return problem(not_now()) };
+        let Some((lock, signer)) = &mut self.locked else { return problem(L("无法读取或保存设备锁。", "Could not read or save the lock.")) };
+        let me = locks::Me { id: &id, key: &key, signer };
+        let result = locks::act(&asking(&api), lock, &me, &request["act"]);
+        self.use_lock();
+        client.done(json!({ "lock": result.map_err(Fail::Problem)? }));
+        Ok(())
     }
     fn set_shields(&mut self, on: bool) -> Done {
         if on == self.shields {
@@ -584,7 +701,130 @@ impl Service {
         self.shields = on;
         Ok(())
     }
-    /// Once a day, outside this service, because the update restarts it.
+    // -- settings from the user center ----------------------------------------
+    fn in_use(&self) -> serde_json::Map<String, Value> {
+        let exit = self.wanted.as_ref();
+        let mut used = serde_json::Map::new();
+        used.insert("shields-up".into(), self.shields.into());
+        used.insert("auto-update".into(), self.auto_update.into());
+        used.insert("advertise-exit-node".into(), exit.is_some_and(ExitSelection::provider).into());
+        used.insert("exit-node".into(), exit.filter(|w| !w.provider()).map_or("", |w| w.ip.as_str()).into());
+        used.insert("advertise-routes".into(), self.extras.offered().into());
+        used.insert("advertise-connector".into(), self.extras.sites().into());
+        used.extend(LISTS.map(|name| (name.to_string(), self.extras.items(name).into())));
+        let label = self.own_row().and_then(|d| cert::label(&d.cert_name, HOST)).unwrap_or_default();
+        used.insert("cert".into(), label.into());
+        used.extend(SWITCHES.iter().map(|(name, _)| (name.to_string(), self.extras.on(name).into())));
+        used
+    }
+    /// Reports what is in use, and applies what the user center asks for.
+    fn sync_remote(&mut self) {
+        if self.phase != Phase::On || self.remote.busy {
+            return;
+        }
+        let ip = self.session.ip();
+        let me = self.rows.iter().find(|d| d.ip == ip).map(|d| (d.id.clone(), d.settings.clone()));
+        let (Some((id, asked)), Some(api)) = (me, self.session.api()) else { return };
+        self.remote.busy = true;
+        let extras = &self.extras;
+        self.remote.problems.retain(|name, p| p != "fixed" || [true, false].iter().any(|v| extras.fixed(name, *v).is_err()));
+        // The second report confirms what the first answer asked for.
+        for _ in 0..3 {
+            let used = self.in_use();
+            let extras = &self.extras;
+            let broken = |name: &str| extras.problem(&[if matches!(name, "advertise-routes" | "advertise-connector") { "routes" } else { name }]).is_some();
+            let Some(body) = self.remote.report(&id, &asked, &used, broken) else { break };
+            let Ok(reply) = api.call("tunnel/settings", Some(&body), true) else {
+                self.remote.failed();
+                break;
+            };
+            let set = self.remote.answered(body, &reply);
+            if set.is_empty() {
+                break;
+            }
+            for (name, value) in set {
+                match self.obey_remote(&name, &value, &used, None) {
+                    Some("waiting") => self.remote.hold(&name, &value),
+                    problem => self.remote.done(&name, problem),
+                }
+            }
+        }
+        self.remote.busy = false;
+    }
+    /// agreed is the user who said yes on this computer.
+    fn obey_remote(&mut self, name: &str, value: &Value, used: &serde_json::Map<String, Value>, agreed: Option<u32>) -> Option<&'static str> {
+        if used.get(name) == Some(value) {
+            return None;
+        }
+        if value.as_bool().is_some_and(|on| self.extras.fixed(name, on).is_err()) {
+            return Some("fixed");
+        }
+        let list = value.as_array().filter(|_| LISTS.contains(&name));
+        let opens = list.is_some_and(|l| !self.extras.added(name, l).is_empty());
+        if agreed.is_none() && (opens || self.remote.needs_consent(name, value)) {
+            return Some("waiting");
+        }
+        if list.is_some() || name == "cert" {
+            let result = match list {
+                Some(list) => self.extras.take(name, list, agreed.unwrap_or(0)),
+                None => self.claim_name(value.as_str().unwrap_or_default()).map(drop).map_err(reason),
+            };
+            self.sync_extras();
+            return result.err().map(|e| {
+                self.say_note(&e);
+                "failed"
+            });
+        }
+        if name == "shields-up" && *value == true && self.extras.netfilter() != "on" {
+            return Some("failed");
+        }
+        let request = match name {
+            "shields-up" => json!({ "shields": value }),
+            "auto-update" => json!({ "auto_update": value }),
+            "exit-node" => json!({ "exit": value }),
+            "advertise-exit-node" => json!({"exit": if *value == true { "share" } else { "" }}),
+            _ => json!({"extra": {name: value}}),
+        };
+        match self.apply(&request) {
+            Ok(()) => None,
+            Err(Fail::Problem(text)) => {
+                self.say_note(&text);
+                Some("failed")
+            }
+            Err(Fail::Canceled) => Some("failed"),
+        }
+    }
+    /// What the user center asks for and somebody here has to answer.
+    fn open_requests(&self) -> Vec<Value> {
+        self.remote.waiting(&self.in_use()).into_iter().map(|(name, value)| {
+            let list = value.as_array().map(Vec::as_slice).unwrap_or_default();
+            let lines = if LISTS.contains(&name) { self.extras.added(name, list) } else { list.iter().filter_map(|v| v.as_str().map(Into::into)).collect() };
+            json!({"name": name, "value": value, "adds": lines})
+        }).collect()
+    }
+    /// The answer to exactly what the person saw.
+    fn approve(&mut self, client: &Arc<Client>, request: &Value) -> Done {
+        if client.uid != 0 {
+            return problem(L("需要管理员权限，请在命令前加 sudo。", "Permission denied. Use sudo."));
+        }
+        self.need_connection()?;
+        let owner = request["owner"].as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+        for asked in request["requests"].as_array().into_iter().flatten() {
+            let Some(now) = self.open_requests().into_iter().find(|r| r == asked) else {
+                return problem(L("请求刚才变了，请重新运行。", "The request has changed. Run this again."));
+            };
+            let (name, used) = (now["name"].as_str().unwrap_or_default(), self.in_use());
+            let problem = if request["yes"] == true { self.obey_remote(name, &now["value"], &used, Some(owner)) } else { Some("declined") };
+            self.remote.done(name, problem);
+            if problem == Some("failed") {
+                return Err(Fail::Problem(std::mem::take(&mut self.note)));
+            }
+        }
+        client.done(self.snapshot());
+        self.sync_remote();
+        Ok(())
+    }
+    /// Once a day.
     fn update_daily(&self) {
         let last = text::read(&self.folder, "update.stamp", 20).and_then(|v| v.parse().ok()).unwrap_or(0);
         if !self.auto_update || (0..86400).contains(&(text::wall() - last)) {
@@ -593,8 +833,16 @@ impl Service {
         if !text::write(&self.folder, "update.stamp", Some(&text::wall().to_string())) {
             return;
         }
+        self.run_update(Source::Site);
+    }
+    /// Outside this service, because the update restarts it.
+    fn run_update(&self, source: Source) {
+        if self.shared.updating.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let program = std::env::current_exe().unwrap_or_default();
-        let mut command = if Path::new("/run/systemd/system").is_dir() {
+        let unit = Path::new("/run/systemd/system").is_dir();
+        let mut command = if unit {
             let mut command = Command::new("systemd-run");
             command.args(["--collect", "--quiet", "--unit=hahascale-update"]).arg(program);
             command
@@ -603,8 +851,17 @@ impl Service {
             command.arg(program);
             command
         };
-        command.args(["update", "--yes"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        thread::spawn(move || command.status());
+        command.args(["update", "--yes", "--source", source.word()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let shared = self.shared.clone();
+        thread::spawn(move || {
+            let _ = command.status();
+            // Whoever is still here to see its end was not updated.
+            let busy = || Command::new("systemctl").args(["is-active", "--quiet", "hahascale-update"]).status().is_ok_and(|s| s.success());
+            while unit && busy() {
+                thread::sleep(Duration::from_secs(1));
+            }
+            shared.updating.store(false, Ordering::Release);
+        });
     }
     /// The next poll opens a new one.
     fn drop_adapter(&mut self, note: &str) {
@@ -652,8 +909,10 @@ impl Service {
             }
         }
         self.directory = directory;
+        self.sync_lock();
         self.sync_extras();
         self.review();
+        self.sync_remote();
         Ok(())
     }
     fn check(&self) -> Check {
@@ -965,6 +1224,10 @@ impl Service {
             Exit::Changed => "changed",
             Exit::Revoked => "revoked",
         };
+        let mut extra = self.extras.status();
+        extra["remote"] = self.open_requests().into();
+        extra["unsigned"] = self.locked.as_ref().filter(|_| on).map(|(l, s)| l.open(s).into_iter().map(|d| json!({"name": d.name, "ip": d.ip})).collect::<Vec<_>>()).into();
+        extra["cert"] = self.own_row().map(|d| d.cert_name.as_str()).filter(|_| on).into();
         json!({"version": VERSION, "state": state, "user": session.username(), "nickname": self.nicknames().get(&self.account()), "ip": if on { me.as_str() } else { "" },
                "adapter": self.adapter.is_some(), "adapter_wanted": self.want_adapter, "adapter_always": self.always_adapter,
                "note": self.note, "notes": self.notes, "wants": session.wants(), "files": peer::waiting(&self.folder.join(INBOX)).len(),
@@ -973,8 +1236,8 @@ impl Service {
                         "family": wanted.map_or(0, |w| w.family), "keep": self.keep, "awaiting": self.awaiting,
                         "path": if on { wanted.map_or("", |w| session.exit_path(&w.ip)) } else { "" },
                         "direct": on && wanted.is_some_and(|w| session.exit_direct(&w.ip))},
-               "shields": self.shields, "auto_update": self.auto_update, "share": session.share_choice(), "operator": self.shared.operator.load(Ordering::Relaxed),
-               "extra": self.extras.status(),
+               "shields": self.shields, "auto_update": self.auto_update, "updating": self.shared.updating.load(Ordering::Acquire), "share": session.share_choice(), "operator": self.shared.operator.load(Ordering::Relaxed),
+               "extra": extra,
                "udp": if on { session.udp() } else { None }, "devices": rows})
     }
     fn need_connection(&self) -> Done {
@@ -1023,8 +1286,10 @@ impl Service {
         }
         self.need_success()?;
         self.open_adapter();
+        self.remote.changed_here();
         self.apply(request)?;
         client.done(self.snapshot());
+        self.sync_remote();
         Ok(())
     }
     /// Add an account. The current one returns if nobody approves the code.
@@ -1084,7 +1349,7 @@ impl Service {
             self.extras.change(&request["extra"]).map_err(Fail::Problem)?;
             self.sync_extras();
             let names: Vec<_> = request["extra"].as_object().into_iter().flatten().map(|e| e.0.as_str()).collect();
-            let routes = names.iter().any(|n| n.ends_with("-routes")).then_some("routes");
+            let routes = names.iter().any(|n| n.ends_with("-routes") || *n == "advertise-connector").then_some("routes");
             if let Some(e) = self.extras.problem(&[&names[..], routes.as_slice()].concat()) {
                 return problem(e);
             }
@@ -1157,8 +1422,10 @@ impl Service {
             self.set_operator(request);
         }
         self.may_change(client, request)?;
+        self.remote.changed_here();
         self.apply(request)?;
         client.done(self.snapshot());
+        self.sync_remote();
         Ok(())
     }
 
@@ -1170,6 +1437,7 @@ impl Service {
         let port = request["port"].to_string();
         let before = self.extras.status()["serve"][&port].take();
         self.extras.serve(request, uid).map_err(Fail::Problem)?;
+        self.remote.drop_list("serve");
         self.sync_extras();
         let gone = |service: &mut Self| {
             let _ = service.extras.put_back(&port, before.clone());
@@ -1218,6 +1486,7 @@ impl Service {
     }
     fn drive(&mut self, client: &Arc<Client>, request: &Value) -> Done {
         self.extras.share(request, client.uid).map_err(Fail::Problem)?;
+        self.remote.drop_list("drive");
         self.sync_extras();
         if let Some(e) = self.extras.problem(&["drive"]) {
             return problem(e);
@@ -1581,6 +1850,14 @@ impl Service {
             "drive" => self.drive(client, request),
             "funnel" => self.funnel(client, request),
             "policy" => self.policy(client),
+            "approve" => self.approve(client, request),
+            "lock" => self.lock(client, request),
+            "cert" => self.cert(client, request),
+            "update" => {
+                self.run_update(Source::parse(request["source"].as_str().unwrap_or_default()));
+                client.done(self.snapshot());
+                Ok(())
+            }
             _ => self.login(client),
         };
         match result {
@@ -1727,6 +2004,7 @@ pub fn main(engine: PathBuf) -> ExitCode {
         jobs: Mutex::new(send),
         operator: AtomicU32::new(operator.unwrap_or(0)),
         login: Mutex::default(),
+        updating: AtomicBool::new(false),
     });
     if let Err(e) = listen(shared.clone(), &socket_path()) {
         eprintln!("hahascaled: {e}");

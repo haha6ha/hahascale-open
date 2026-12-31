@@ -31,6 +31,7 @@ cargo fetch --manifest-path "$(rustc --print sysroot)\lib\rustlib\src\rust\libra
 cargo test --locked --manifest-path Native/Cargo.toml --features modern,pair
 cargo test --locked --manifest-path Native/Runtime/Cargo.toml
 cargo test --locked --manifest-path Native/Links/Cargo.toml
+cargo test --locked --manifest-path Native/Serve/Cargo.toml
 cargo test --locked --manifest-path Native/Apple/Cargo.toml
 ```
 
@@ -118,6 +119,7 @@ These run on Windows, macOS and Linux:
 cargo test --locked --manifest-path Native/Cargo.toml --features modern,pair
 cargo test --locked --manifest-path Native/Runtime/Cargo.toml
 cargo test --locked --manifest-path Native/Links/Cargo.toml
+cargo test --locked --manifest-path Native/Serve/Cargo.toml
 cargo test --locked --manifest-path Native/Apple/Cargo.toml
 ```
 

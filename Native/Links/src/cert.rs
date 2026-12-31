@@ -143,6 +143,14 @@ impl Store {
     pub fn load(&self, name: &str) -> Option<Ready> {
         self.build(name, &fs::read_to_string(self.path(name, "pem")).ok()?).filter(|r| r.until > now())
     }
+    /// Certificate and key as PEM, for other programs of the user.
+    pub fn export(&self, name: &str) -> Option<(String, String)> {
+        self.load(name)?;
+        let chain = fs::read_to_string(self.path(name, "pem")).ok()?;
+        let key = crate::base64(&self.key(name)?.0);
+        let rows: Vec<_> = key.as_bytes().chunks(64).map(String::from_utf8_lossy).collect();
+        Some((chain, format!("-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n", rows.join("\n"))))
+    }
     fn build(&self, name: &str, pem: &str) -> Option<Ready> {
         let chain: Vec<CertificateDer> = CertificateDer::pem_slice_iter(pem.as_bytes()).collect::<Result<_, _>>().ok()?;
         let (from, until) = validity(chain.first()?)?;

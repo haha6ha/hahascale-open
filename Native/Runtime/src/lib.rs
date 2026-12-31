@@ -63,6 +63,7 @@ pub struct Response {
 
 #[cfg(any(feature = "desktop", windows))]
 pub mod dial;
+pub mod doors;
 mod identity;
 pub use identity::Identity;
 pub mod echo;
@@ -71,7 +72,10 @@ pub mod grants;
 pub mod hosted;
 #[cfg(feature = "desktop")]
 mod net;
+pub mod names;
 mod provider;
+mod shields;
+pub mod subnet;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod uplink;
 #[cfg(target_os = "linux")]
@@ -354,6 +358,11 @@ pub struct Runtime {
     next_tick: u64,
     selected: Option<u16>,
     controlled: Option<u64>,
+    shields: shields::Shields,
+    subnets: subnet::Subnets,
+    doors: doors::Doors,
+    /// Answers for our own system that wait for the next poll.
+    ready: Vec<Vec<u8>>,
 }
 // Only advertise IPv6 on the interface carrying the authenticated control
 // connection. A missing or unusable second address must never block the relay.
@@ -487,6 +496,10 @@ impl Runtime {
             next_tick: 0,
             selected: None,
             controlled: None,
+            shields: Default::default(),
+            subnets: subnet::Subnets::new(),
+            doors: Default::default(),
+            ready: Vec::new(),
         }
     }
     /// The next first key of a device. The host stores it with its own secret.
@@ -512,12 +525,48 @@ impl Runtime {
             s.trust(peer);
         }
     }
+    /// Only these devices with these keys from now on, or all of them.
+    pub fn lock(&mut self, signed: Option<HashMap<Id, Key>>) {
+        if let Some(s) = self.mesh.secure() {
+            s.lock(signed);
+        }
+    }
+    /// Devices that wait for a signature.
+    pub fn unsigned(&mut self) -> Vec<u16> {
+        self.mesh.secure().map_or(Vec::new(), |s| s.unsigned())
+    }
     /// When the controller last answered a UDP registration or sent a grant.
     pub fn controlled(&self) -> Option<u64> {
         self.controlled
     }
     pub fn update_authorized(&mut self, own: &[u16], guests: &[Grant]) {
         self.service.update(own, guests, self.wire.slot, now());
+        self.set_own(own, now());
+    }
+    /// Who may use shared subnets and ports, as of a time. A client whose exit list has only guests calls it after each update.
+    pub fn set_own(&mut self, own: &[u16], at: u64) {
+        self.subnets.members(own, at);
+        self.doors.members(own, at);
+    }
+    /// Refuse connections that other devices open.
+    pub fn set_shields(&mut self, up: bool) {
+        self.shields.set(up);
+    }
+    /// Subnets behind this device, and those behind own devices with their number.
+    pub fn set_subnets(&mut self, provide: &[subnet::Net], via: &[(subnet::Net, u16)]) {
+        self.subnets.set(provide, via);
+    }
+    /// Whether this packet of our system, or for it, belongs to a network behind an own device.
+    pub fn carries(&self, p: &[u8], outbound: bool) -> bool {
+        self.subnets.carries(p, self.wire.slot, outbound)
+    }
+    /// Answer questions about names at `names::RESOLVER`. The others go to `upstream`.
+    pub fn set_names(&mut self, names: Option<names::Names>, upstream: subnet::Upstream) {
+        self.subnets.set_names(names, upstream);
+    }
+    /// Answer these TCP ports here, for the own devices only.
+    pub fn set_doors(&mut self, ports: &[u16], serve: doors::Serve) {
+        self.doors.set(ports, serve);
     }
     pub fn provide_exit(&mut self, value: bool) {
         self.service.enabled = value && self.selected.is_none();
@@ -526,11 +575,16 @@ impl Runtime {
     pub fn users(&self) -> usize {
         self.service.leases.len()
     }
+    /// Whether something here answers for other computers.
+    pub fn serving(&self) -> bool {
+        self.users() > 0 || self.subnets.guests() > 0 || self.doors.guests() > 0
+    }
     pub fn provided(&self) -> (u64, u64) {
         self.service.traffic
     }
     pub fn provider_active(&self) -> bool {
-        self.service.active(now())
+        let at = now();
+        self.service.active(at) || self.subnets.active(at) || self.doors.active(at)
     }
     pub fn available(&self) -> bool {
         self.mesh.available()
@@ -652,6 +706,17 @@ impl Runtime {
     }
     pub fn submit_tun(&mut self, p: &[u8]) -> io::Result<bool> {
         let at = now();
+        match self.subnets.outgoing(p, self.wire.slot, &mut self.shields, at) {
+            subnet::Out::Other => self.submit(p, at),
+            subnet::Out::There(p) => self.submit(&p, at),
+            subnet::Out::Here(p) => {
+                self.ready.extend(Some(p).filter(|p| !p.is_empty()));
+                Ok(false)
+            }
+        }
+    }
+    fn submit(&mut self, p: &[u8], at: u64) -> io::Result<bool> {
+        self.shields.sent(p, self.wire.slot, at);
         if let Some((true, data)) = self.mesh.outgoing(p, at) {
             self.wire.send_packet(data)?;
             return Ok(false);
@@ -736,6 +801,25 @@ impl Runtime {
             }
         }
         self.service.poll(&mut self.wire, &mut self.mesh, at)?;
+        let slot = self.wire.slot;
+        out.retain(|p| self.shields.pass(p, slot, at));
+        out.retain(|p| !self.doors.incoming(p, slot, at));
+        for p in &mut out {
+            match self.subnets.incoming(p, slot, &self.shields, at) {
+                subnet::Out::Here(inner) => *p = inner,
+                _ => self.subnets.answered(p, at),
+            }
+        }
+        out.retain(|p| !p.is_empty());
+        out.append(&mut self.ready);
+        // Otherwise the data waits in the sockets of the shared computers.
+        if self.wire.can_send_packet() {
+            let (here, there) = self.subnets.poll(slot, at);
+            out.extend(here);
+            for p in there.into_iter().chain(self.doors.poll(at)) {
+                self.submit(&p, at)?;
+            }
+        }
         Ok(out)
     }
 }

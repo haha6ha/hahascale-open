@@ -85,6 +85,10 @@ impl Entry {
     pub fn app(&self) -> PathBuf {
         self.root.join("hahascale.exe")
     }
+    /// The folder of the command for PATH.
+    pub fn cli(&self) -> PathBuf {
+        self.root.join("cli")
+    }
     pub fn remover_path(&self) -> PathBuf {
         self.root.join(REMOVER)
     }
@@ -99,6 +103,10 @@ pub trait System: Send + Sync {
     fn stop(&self, apps: &[PathBuf]) -> Result<()>;
     fn launch(&self, app: &Path) -> bool;
     fn write_link(&self, link: &Path, app: &Path) -> io::Result<()>;
+    /// Whether one of these folders is on the user's PATH.
+    fn on_path(&self, folders: &[PathBuf]) -> bool;
+    /// Takes these folders off the user's PATH, then adds the other one.
+    fn set_path(&self, old: &[PathBuf], new: Option<&Path>) -> io::Result<()>;
     /// Folders of Windows and of other users' programs.
     fn reserved(&self) -> Vec<PathBuf>;
 }
@@ -108,6 +116,8 @@ pub struct Outcome {
     pub kept: bool,
     pub launch_failed: bool,
     pub restarted: bool,
+    /// The command is on PATH, or could not be added or removed.
+    pub path: Option<bool>,
 }
 
 fn within(path: &Path, folder: &Path) -> bool {
@@ -208,6 +218,9 @@ impl<S: System> Deployment<S> {
     pub fn had_desktop_link(&self) -> bool {
         self.entries().and_then(|e| self.known_link(&self.desktop, &e)).is_ok_and(|h| h.is_some())
     }
+    pub fn had_path(&self) -> bool {
+        self.entries().is_ok_and(|e| self.system.on_path(&e.iter().map(Entry::cli).collect::<Vec<_>>()))
+    }
     fn prepare(&self, folder: &Path, entries: &[Entry], refused: Conflict) -> Result<Shortcut> {
         Shortcut::new(folder, self.known_link(folder, entries)?)?.ok_or(refused.into())
     }
@@ -257,6 +270,8 @@ impl<S: System> Deployment<S> {
             fs::remove_file(cache)?;
         }
         remove_known(&entry.remover_path(), entry.remover.as_deref())?;
+        // A folder that is left on PATH does no harm.
+        let _ = self.system.set_path(&[entry.cli()], None);
         self.system.forget(entry)?;
         remove_empty(&entry.root)?;
         Ok(entry.root.is_dir())
@@ -281,7 +296,7 @@ impl<S: System> Deployment<S> {
         progress(100);
         Ok(Outcome { kept, ..Default::default() })
     }
-    pub fn install(&self, plan: &Plan, own: Package, desktop: bool, downgrade: bool, progress: &dyn Fn(u32)) -> Result<Outcome> {
+    pub fn install(&self, plan: &Plan, own: Package, desktop: bool, path: bool, downgrade: bool, progress: &dyn Fn(u32)) -> Result<Outcome> {
         let entries = self.entries()?;
         let newer = entries.first().is_some_and(|e| e.version > Version::own());
         if entries != plan.seen || (downgrade && !newer) {
@@ -370,6 +385,12 @@ impl<S: System> Deployment<S> {
             out.kept |= !r.finish();
             out.kept |= !clean(&stage);
         }
+        let mut old: Vec<_> = entries.iter().map(Entry::cli).collect();
+        old.push(entry.cli());
+        // An older version that is put back may come without the command.
+        let command = entry.cli().join("hahascale.exe").is_file();
+        let done = self.system.set_path(&old, Some(&*entry.cli()).filter(|_| path && command)).is_ok();
+        out.path = (path && command || !done).then_some(done);
         progress(93);
         if action != Action::Install {
             // Older installations stay until the new one has started.

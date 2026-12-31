@@ -3,11 +3,23 @@ use crate::sys;
 use std::{path::Path, sync::atomic::{AtomicBool, Ordering::Relaxed}};
 use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 
+#[cfg(not(test))]
 static ENGLISH: AtomicBool = AtomicBool::new(false);
+// Tests run side by side, so each has a language of its own.
+#[cfg(test)]
+thread_local!(static ENGLISH: AtomicBool = const { AtomicBool::new(false) });
+#[cfg(not(test))]
+fn state<R>(f: impl FnOnce(&AtomicBool) -> R) -> R {
+    f(&ENGLISH)
+}
+#[cfg(test)]
+fn state<R>(f: impl FnOnce(&AtomicBool) -> R) -> R {
+    ENGLISH.with(f)
+}
 const FILE: &str = "ui-language.txt";
 
 pub fn english() -> bool {
-    ENGLISH.load(Relaxed)
+    state(|e| e.load(Relaxed))
 }
 pub fn l(zh: &'static str, en: &'static str) -> &'static str {
     if english() { en } else { zh }
@@ -24,14 +36,13 @@ pub enum Choice {
 }
 impl Choice {
     fn apply(self) {
-        ENGLISH.store(
-            match self {
-                Choice::System => system_english(),
-                Choice::Chinese => false,
-                Choice::English => true,
-            },
-            Relaxed,
-        );
+        let english = match self {
+            Choice::System => system_english(),
+            Choice::Chinese => false,
+            Choice::English => true,
+        };
+        state(|e| e.store(english, Relaxed));
+        crate::language_changed(english);
     }
 }
 pub fn load(folder: Option<&Path>) -> Choice {

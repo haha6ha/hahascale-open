@@ -5,6 +5,7 @@ use crate::{
     text::{self, hex, is_hex, is_id, wall, L},
 };
 use hahascale_runtime::Identity;
+use hahascale_serve::lock::{Lock, Signer};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -130,6 +131,36 @@ pub fn keys(account: &str) -> Result<Identity, Fail> {
             folder.join(&name).display()
         ))
     })
+}
+/// The lock of the account as this computer knows it, and the key that signs for it. A damaged lock
+/// must not open the connection for everybody, so that is an error.
+pub fn locking(account: &str) -> Result<(Lock, Signer), Fail> {
+    let (folder, name) = installation_file(account);
+    let place = |end: &str| (format!("{name}.{end}"), folder.join(format!("{name}.{end}")).symlink_metadata().is_ok());
+    let (file, there) = place("lock");
+    let lock = if there { text::read(&folder, &file, 4 << 20).and_then(|v| Lock::load(&v)) } else { Some(Lock::default()) };
+    let (file, there) = place("signer");
+    let secret = if there {
+        text::read(&folder, &file, 64).filter(|v| is_hex(v, 64)).and_then(|v| {
+            let mut raw = [0; 32];
+            raw.iter_mut().enumerate().try_for_each(|(i, b)| u8::from_str_radix(&v[2 * i..2 * i + 2], 16).map(|v| *b = v)).ok().map(|()| raw)
+        })
+    } else {
+        text::random::<32>().filter(|raw| text::write(&folder, &file, Some(&hex(raw))))
+    };
+    let signer = secret.and_then(|s| Signer::new(&s));
+    lock.zip(signer).ok_or_else(|| Fail::Problem(say!("无法读取或保存设备锁：{}", "Could not read or save the lock: {}", folder.join(&name).display())))
+}
+pub fn save_lock(account: &str, lock: &Lock) -> bool {
+    let (folder, name) = installation_file(account);
+    text::write(&folder, &(name + ".lock"), Some(&lock.save()))
+}
+/// The commands that tell the bridge which devices are signed.
+pub fn lock_lines(lock: &Lock) -> Vec<String> {
+    let Some(signed) = lock.signed() else { return vec!["LOCK\tOFF".into()] };
+    let rows: Vec<_> = signed.iter().map(|(id, key)| format!("\t{}:{}", hex(id), hex(key))).collect();
+    let rows = rows.chunks(20).map(|c| format!("LOCK{}", c.concat()));
+    ["LOCK\tBEGIN".to_string()].into_iter().chain(rows).chain(["LOCK\tEND".into()]).collect()
 }
 pub fn save_keys(account: &str, keys: &Identity) -> bool {
     let (folder, name) = installation_file(account);

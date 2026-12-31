@@ -9,7 +9,10 @@ use crate::{
     tun::{self, Adapter, Tun},
 };
 use hahascale_core::{mesh_peer, transport::valid_inner};
-use hahascale_runtime::slot;
+use hahascale_runtime::{
+    slot,
+    subnet::{carried, local_traffic, Net},
+};
 use std::{
     io,
     sync::{
@@ -114,10 +117,64 @@ pub fn helper(args: &[&str]) -> i32 {
     run().unwrap_or(1)
 }
 
-/// The mesh always, public addresses only while an exit is in use.
-fn accept(p: &[u8], slot: u16, outbound: bool, internet: bool) -> bool {
-    mesh_peer(p, slot, outbound).is_some() || internet && valid_inner(p, slot, outbound)
+/// What the adapter carries beside the mesh: questions about names, and subnets behind own devices.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Setup {
+    pub names: bool,
+    /// Private subnets, and single addresses of sites behind own devices.
+    pub nets: Vec<Net>,
+    /// Whole names that are answered like those of the devices.
+    pub whole: Vec<String>,
 }
+/// Names in one request to the helper.
+const WHOLE: usize = 256;
+impl Setup {
+    fn encode(&self) -> Vec<u8> {
+        let mut names = String::new();
+        for name in self.whole.iter().take(WHOLE).filter(|n| hahascale_serve::apps::good(n)) {
+            if names.len() + name.len() < crate::pipe::SETUP_MAX / 2 {
+                names += &format!("{name}\n");
+            }
+        }
+        let nets: Vec<_> = self.nets.iter().take((crate::pipe::SETUP_MAX - 3 - names.len()) / 5).collect();
+        let mut out = vec![u8::from(self.names)];
+        out.extend((nets.len() as u16).to_be_bytes());
+        nets.iter().for_each(|n| out.extend(n.address().octets().into_iter().chain([n.bits()])));
+        out.extend(names.as_bytes());
+        out
+    }
+    /// The app is not trusted here: only private subnets apart from the mesh, single public addresses, and plain names.
+    fn decode(data: &[u8]) -> Option<Setup> {
+        let (flag, rest) = data.split_first()?;
+        let (count, rest) = rest.split_first_chunk::<2>()?;
+        let (nets, names) = rest.split_at_checked(5 * usize::from(u16::from_be_bytes(*count)))?;
+        let net = |c: &[u8]| {
+            let [a, b, c, d, n] = <[u8; 5]>::try_from(c).ok()?;
+            Net::new([a, b, c, d].into(), n).or_else(|| Net::host([a, b, c, d].into()).filter(|_| n == 32))
+        };
+        let whole: Vec<String> = std::str::from_utf8(names).ok()?.lines().map(Into::into).collect();
+        let good = whole.len() <= WHOLE && whole.iter().all(|n| hahascale_serve::apps::good(n));
+        good.then_some(Setup { names: *flag == 1, nets: nets.chunks(5).map(net).collect::<Option<_>>()?, whole })
+    }
+    fn any(&self) -> bool {
+        self.names || !self.nets.is_empty()
+    }
+}
+/// What passes beside the mesh.
+#[derive(Clone, Default)]
+struct Beside {
+    /// Private addresses, for subnets and names.
+    local: bool,
+    /// Single addresses of sites, which are public.
+    sites: Vec<Net>,
+}
+/// The mesh always, public addresses only while an exit is in use, private ones only for subnets and names.
+fn accept(p: &[u8], slot: u16, outbound: bool, internet: bool, beside: &Beside) -> bool {
+    mesh_peer(p, slot, outbound).is_some() || internet && valid_inner(p, slot, outbound) || beside.local && local_traffic(p, slot, outbound)
+        || !beside.sites.is_empty() && carried(p, slot, outbound, beside.sites.iter().copied())
+}
+/// The app has checked its own side already.
+const ANY: Beside = Beside { local: true, sites: Vec::new() };
 type Deliver = Box<dyn Fn(&[u8]) + Send>;
 type Failed = Box<dyn FnOnce() + Send>;
 fn serve(pipe: Pipe, slot: u16, open: impl Fn(Deliver, Failed) -> io::Result<Box<dyn Adapter>>) {
@@ -144,14 +201,26 @@ fn serve_until_closed(
 ) -> io::Result<()> {
     let mut adapter: Option<Box<dyn Adapter>> = None;
     let internet = Arc::new(AtomicBool::new(false));
+    let beside = Arc::new(Mutex::new(Beside::default()));
     let mut first = Some(Duration::from_secs(20));
     loop {
         let op = match rx.next(first)? {
             Frame::Packet(p) => {
                 let to = adapter.as_mut().ok_or_else(bad)?;
-                if accept(p, slot, false, internet.load(Relaxed)) {
+                if accept(p, slot, false, internet.load(Relaxed), &crate::sys::lock(&beside)) {
                     to.write(p)?;
                 }
+                continue;
+            }
+            Frame::Setup(data) => {
+                let to = adapter.as_mut().ok_or_else(bad)?;
+                let setup = Setup::decode(data).ok_or_else(bad)?;
+                let local = setup.any();
+                // The mesh goes on without them.
+                let done = to.setup(&setup);
+                let sites = setup.nets.into_iter().filter(|n| Net::new(n.address(), n.bits()).is_none()).collect();
+                *crate::sys::lock(&beside) = Beside { local, sites };
+                tx.send(if done.is_ok() { Op::Ok } else { Op::Error });
                 continue;
             }
             Frame::Op(op) => op,
@@ -160,10 +229,10 @@ fn serve_until_closed(
             (Op::Close, _) => return Ok(()),
             (Op::Open, None) => {
                 first = None;
-                let (out, broken, public) = (tx.clone(), tx.clone(), internet.clone());
+                let (out, broken, public, private) = (tx.clone(), tx.clone(), internet.clone(), beside.clone());
                 adapter = Some(open(
                     Box::new(move |p| {
-                        if accept(p, slot, true, public.load(Relaxed)) {
+                        if accept(p, slot, true, public.load(Relaxed), &crate::sys::lock(&private)) {
                             out.packet(p);
                         }
                     }),
@@ -172,6 +241,7 @@ fn serve_until_closed(
             }
             (Op::Pause, Some(_)) => {
                 internet.store(false, Relaxed);
+                *crate::sys::lock(&beside) = Beside::default();
                 adapter = None;
             }
             (Op::ExitOff, Some(a)) => {
@@ -210,9 +280,10 @@ impl Broker {
         std::thread::spawn(move || {
             while let Ok(frame) = rx.next(None) {
                 match frame {
-                    Frame::Packet(p) if active.load(Relaxed) && accept(p, slot, true, true) => deliver(p),
+                    Frame::Packet(p) if active.load(Relaxed) && accept(p, slot, true, true, &ANY) => deliver(p),
                     Frame::Packet(_) => (),
                     Frame::Op(op) => drop(answer.send(op)),
+                    Frame::Setup(_) => (),
                 }
             }
             tx.close();
@@ -232,16 +303,24 @@ impl Broker {
         self.active.load(Relaxed)
     }
     fn request(&self, op: Op, seconds: u64) -> io::Result<()> {
-        let replies = crate::api::lock(&self.replies);
+        self.ask(seconds, || self.tx.send(op))
+    }
+    fn ask(&self, seconds: u64, send: impl FnOnce() -> bool) -> io::Result<()> {
+        let replies = crate::sys::lock(&self.replies);
         while replies.try_recv().is_ok() {}
-        if !self.tx.send(op) {
+        if !send() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         match replies.recv_timeout(Duration::from_secs(seconds)) {
             Ok(Op::Ok) => Ok(()),
             Ok(Op::Conflict) => Err(tun::conflict()),
+            Ok(Op::Error) => Err(io::ErrorKind::Unsupported.into()),
             _ => Err(io::ErrorKind::BrokenPipe.into()),
         }
+    }
+    /// A new adapter starts without any. The adapter stays in use if this fails.
+    pub fn setup(&self, setup: &Setup) -> io::Result<()> {
+        self.ask(10, || self.tx.setup(&setup.encode()))
     }
     pub fn resume(&self) -> io::Result<()> {
         self.request(Op::Open, 20)?;
@@ -266,7 +345,7 @@ impl Broker {
     }
     /// A packet from the tunnel. False once the helper is gone.
     pub fn write(&self, p: &[u8]) -> bool {
-        if self.active() && accept(p, self.slot, false, true) { self.tx.packet(p) } else { self.available() }
+        if self.active() && accept(p, self.slot, false, true, &ANY) { self.tx.packet(p) } else { self.available() }
     }
     pub fn close(&self) {
         self.active.store(false, Relaxed);
@@ -364,7 +443,7 @@ pub fn request_access(slot: u16, owner: isize, remember: bool) -> io::Result<Pip
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{api::lock, pipe::tests::pair};
+    use crate::{sys::lock, pipe::tests::pair};
     type Log = Arc<Mutex<Vec<String>>>;
     #[allow(dead_code)] // The second part only keeps the callback alive.
     struct Fake(Log, Arc<Mutex<Option<Deliver>>>);
@@ -376,6 +455,10 @@ mod tests {
         fn exit(&mut self, on: bool, family: u8) -> io::Result<()> {
             lock(&self.0).push(format!("exit {on} {family}"));
             if family == 6 { Err(bad()) } else { Ok(()) }
+        }
+        fn setup(&mut self, setup: &Setup) -> io::Result<()> {
+            lock(&self.0).push(format!("setup {} {}", setup.names, setup.nets.iter().map(Net::to_string).collect::<Vec<_>>().join(" ")));
+            if setup.nets.len() == 1 { Ok(()) } else { Err(bad()) }
         }
     }
     impl Drop for Fake {
@@ -404,6 +487,23 @@ mod tests {
         let body = sum(&p[20..]);
         p[22..24].copy_from_slice(&body);
         p
+    }
+    /// From a computer of a subnet to this device.
+    fn private(len: usize) -> Vec<u8> {
+        let mut p = echo(7, [10, 203, 0, 7], len);
+        p[12..16].copy_from_slice(&[192, 168, 1, 9]);
+        p
+    }
+    #[test]
+    fn only_private_subnets_reach_the_helper() {
+        for bad in [&[][..], &[1, 0, 1, 10, 0, 0], &[1, 0, 1, 8, 8, 8, 0, 24], &[0, 0, 1, 10, 203, 0, 0, 16], &[0, 0, 1, 10, 203, 0, 4, 32], &[0, 0, 1, 0, 0, 0, 0, 0], &[0, 0, 1, 192, 168, 1, 1, 24], b"\x01\0\0nas", b"\x01\0\0a.b\\c.com\n"] {
+            assert!(Setup::decode(bad).is_none(), "{bad:?}");
+        }
+        let all = Setup { names: true, nets: vec![Net::parse("192.168.1.0/24").unwrap(), Net::host([8, 8, 8, 8].into()).unwrap()], whole: vec!["example.com".into(), "nas.v2.example.com".into()] };
+        assert_eq!(Setup::decode(&all.encode()), Some(all.clone()));
+        let many = Setup { names: true, nets: vec![all.nets[1]; 5000], whole: vec![format!("{}.com", "a".repeat(60)); 5000] };
+        let sent = many.encode();
+        assert!(sent.len() <= crate::pipe::SETUP_MAX && Setup::decode(&sent).is_some());
     }
     #[test]
     fn the_helper_serves_one_app_and_cleans_up() {
@@ -439,6 +539,17 @@ mod tests {
                 lock(&deliver).as_ref().unwrap()(p);
             }
             assert_eq!(packets.recv().unwrap(), out);
+            // Subnets pass only while they are in use.
+            let (into, back) = (echo(7, [192, 168, 1, 9], 60), private(60));
+            lock(&deliver).as_ref().unwrap()(&into);
+            let one = Setup { names: true, nets: vec![Net::parse("192.168.1.0/24").unwrap()], ..Default::default() };
+            b.setup(&one).unwrap();
+            assert_eq!(Setup::decode(&one.encode()), Some(one));
+            lock(&deliver).as_ref().unwrap()(&into);
+            assert_eq!(packets.recv().unwrap(), into);
+            assert!(b.write(&back));
+            assert!(b.setup(&Setup::default()).is_err() && b.available());
+            assert!(b.write(&back));
             b.exit(Some(0)).unwrap();
             b.exit(None).unwrap();
             b.pause().unwrap();
@@ -447,7 +558,7 @@ mod tests {
             b.close();
             helper.join().unwrap();
             assert!(!b.available() && failures.try_recv().is_err() && packets.try_recv().is_err());
-            assert_eq!(lock(&log).join(","), "write 60,exit true 0,exit false 0,removed,removed");
+            assert_eq!(lock(&log).join(","), "write 60,setup true 192.168.1.0/24,write 60,setup false ,exit true 0,exit false 0,removed,removed");
         }
     }
     #[test]

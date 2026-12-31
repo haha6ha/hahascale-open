@@ -8,6 +8,7 @@ pub struct Reply {
     pub status: u32,
     pub body: Vec<u8>,
     pub cookies: Vec<String>,
+    pub location: String,
 }
 struct Net(*mut c_void);
 impl Net {
@@ -62,6 +63,14 @@ impl Client {
         &self, to: &Target, method: &str, path: &str, headers: &[(&str, &str)],
         body: Option<&[u8]>, timeout: u32, limit: usize,
     ) -> io::Result<Reply> {
+        self.watch(to, method, path, headers, body, timeout, limit, &|_| ())
+    }
+    /// `progress` hears how many bytes have arrived.
+    #[allow(clippy::too_many_arguments)]
+    pub fn watch(
+        &self, to: &Target, method: &str, path: &str, headers: &[(&str, &str)],
+        body: Option<&[u8]>, timeout: u32, limit: usize, progress: &dyn Fn(usize),
+    ) -> io::Result<Reply> {
         let mut lines = String::new();
         for (name, value) in headers {
             if value.chars().any(|c| c.is_control()) {
@@ -78,7 +87,8 @@ impl Client {
             let call = Net::new(WinHttpOpenRequest(
                 link.0, method.as_ptr(), path.as_ptr(), null(), null(), null(), flags,
             ))?;
-            let t = timeout as i32;
+            // A long download still notices a dead connection.
+            let t = timeout.min(60_000) as i32;
             check(WinHttpSetTimeouts(call.0, t, t, t, t))?;
             let off = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
             check(WinHttpSetOption(call.0, WINHTTP_OPTION_DISABLE_FEATURE, (&raw const off).cast(), 4))?;
@@ -106,6 +116,11 @@ impl Client {
                 }
                 cookies.push(narrow(&text));
             }
+            let mut location = [0u16; 4096];
+            let mut size = 8192;
+            WinHttpQueryHeaders(
+                call.0, WINHTTP_QUERY_LOCATION, null(), location.as_mut_ptr().cast(), &mut size, null_mut(),
+            );
             let mut out = Vec::new();
             let mut part = vec![0u8; 16 * 1024];
             loop {
@@ -121,8 +136,9 @@ impl Client {
                     return Err(crate::sys::bad());
                 }
                 out.extend_from_slice(&part[..read as usize]);
+                progress(out.len());
             }
-            Ok(Reply { status, body: out, cookies })
+            Ok(Reply { status, body: out, cookies, location: narrow(&location) })
         }
     }
 }
@@ -158,7 +174,7 @@ mod tests {
         let to = Target { host: "127.0.0.1", port, secure: false };
         let r = c.send(&to, "POST", "/api/x", &[("X-A", "b")], Some(b"{}"), 5000, 100).unwrap();
         assert_eq!((r.status, &r.body[..]), (302, &b"ok"[..]));
-        assert_eq!(r.cookies, ["a=1", "b=2"]);
+        assert_eq!((r.cookies, r.location.as_str()), (vec!["a=1".to_owned(), "b=2".into()], "http://127.0.0.1:1/"));
         let got = task.join().unwrap();
         assert!(got.starts_with("POST /api/x HTTP/1.1\r\n") && got.contains("X-A: b\r\n"));
         assert!(c.send(&to, "GET", "/", &[("X-A", "b\r\nC: d")], None, 500, 9).is_err());

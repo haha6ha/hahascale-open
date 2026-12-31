@@ -18,7 +18,7 @@ final class Rules {
     // API and tunnel. Pages, links and saved data stay with DEFAULT_SERVER.
     static final String CONNECT_SERVER="https://v2.haha2.cc.cd";
     static final String PREVIOUS_SERVER="https://console.haha2.cc.cd";
-    static final String CLIENT_VERSION="2.2.0";
+    static final String CLIENT_VERSION="2.3.0";
     static final String DEVICE_CONSOLE=DEFAULT_SERVER+"/user/#/devices";
 
     // Allow room for the switch, avatar, 48 dp actions and an uncut IP.

@@ -70,7 +70,9 @@ fn run(args: &[String]) -> deploy::Result<i32> {
     if remover && args.is_empty() {
         return relaunch(&d, &exe).map(|_| 0);
     }
-    if args != if remover { &["--confirm"][..] } else { &[] } {
+    // The program or its command downloaded this file, and the user has agreed there.
+    let update = !remover && args == ["--update"];
+    if !update && args != if remover { &["--confirm"][..] } else { &[] } {
         return Ok(2);
     }
     // SAFETY: a terminated name; the handle lives until the window closes.
@@ -89,10 +91,12 @@ fn run(args: &[String]) -> deploy::Result<i32> {
         plan.action = Action::Uninstall;
         plan.installed = Some(Version::own());
     }
-    let desktop = d.had_desktop_link();
-    window::show(d, package, plan, desktop)?;
+    let ticked = [d.had_desktop_link(), d.had_path()];
+    window::show(d, package, plan, ticked, update)?;
     Ok(0)
 }
+/// Called by lang.rs.
+fn language_changed(_: bool) {}
 fn main() {
     // SAFETY: a constant flag.
     unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };

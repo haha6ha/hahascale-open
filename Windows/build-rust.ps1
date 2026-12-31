@@ -95,10 +95,13 @@ $env:RUSTC_BOOTSTRAP=$null
 $work=Join-Path $PSScriptRoot ('obj\app-'+[guid]::NewGuid().ToString('N'))
 $pkg=Join-Path $work 'payload'
 $outDir=Join-Path $work 'release'
-$null=New-Item -ItemType Directory -Path $outDir,"$pkg\Licenses\wintun-0.14.1"
+$null=New-Item -ItemType Directory -Path $outDir,"$pkg\cli","$pkg\Licenses\wintun-0.14.1"
 Copy-Item -LiteralPath "$client\target\$target\release\hahascale.exe" -Destination $pkg
+# The command line has the same name, in a folder of its own for PATH.
+Copy-Item -LiteralPath "$client\target\$target\release\hahascale-cli.exe" -Destination "$pkg\cli\hahascale.exe"
 $installer="$setup\target\$target\release\hahascale-setup.exe"
 Test-Program "$pkg\hahascale.exe"
+Test-Program "$pkg\cli\hahascale.exe"
 Test-Program $installer
 # The unmodified official x64 DLL, with its license.
 $wintun=Join-Path $PSScriptRoot 'Wintun'
@@ -107,7 +110,7 @@ Copy-Item -LiteralPath "$wintun\wintun.dll" -Destination $pkg
 Copy-Item -LiteralPath "$wintun\LICENSE.txt" -Destination "$pkg\Licenses\wintun-0.14.1"
 Copy-Item -LiteralPath "$PSScriptRoot\README.md" -Destination $pkg
 [IO.File]::WriteAllText("$pkg\Licenses\THIRD-PARTY.txt",(Get-Notices))
-$files='hahascale.exe','wintun.dll','README.md','Licenses/THIRD-PARTY.txt','Licenses/wintun-0.14.1/LICENSE.txt'
+$files='hahascale.exe','cli/hahascale.exe','wintun.dll','README.md','Licenses/THIRD-PARTY.txt','Licenses/wintun-0.14.1/LICENSE.txt'
 
 $zip=Join-Path $outDir "$stem.zip"
 $archive=[IO.Compression.ZipFile]::Open($zip,[IO.Compression.ZipArchiveMode]::Create)

@@ -8,6 +8,7 @@ mod choice;
 mod device;
 mod engine;
 mod jni;
+mod offers;
 
 use engine::Engine;
 use std::{

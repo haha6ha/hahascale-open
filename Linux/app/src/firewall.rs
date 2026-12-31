@@ -93,8 +93,9 @@ pub fn restore_ssh() {
     }
 }
 
-/// Traffic between the devices and these subnets. If it is stateful, only the devices can begin a connection.
-pub fn share_subnets(link: &str, subnets: &[String], hide: bool, stateful: bool) -> bool {
+/// Traffic between the devices and these subnets. Those in hidden see this computer instead of the device.
+/// If it is stateful, only the devices can begin a connection.
+pub fn share_subnets(link: &str, subnets: &[String], hidden: &[String], stateful: bool) -> bool {
     stop_sharing();
     if mode() == "off" {
         return true;
@@ -107,7 +108,8 @@ pub fn share_subnets(link: &str, subnets: &[String], hide: bool, stateful: bool)
     }
     pass.extend([format!("-o {link} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"), format!("-i {link} -j DROP"), format!("-o {link} -j DROP")]);
     let size: Vec<_> = ["-i", "-o"].iter().map(|d| format!("{d} {link} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss {}", super::route::MTU - 40)).collect();
-    let nat = each(&|s| format!("-s 10.203.0.0/16 -d {s} ! -o {link} -j MASQUERADE"));
+    let hide = !hidden.is_empty();
+    let nat: Vec<_> = hidden.iter().map(|s| format!("-s 10.203.0.0/16 -d {s} ! -o {link} -j MASQUERADE")).collect();
     if chain(FOUR, "HAHASCALE-FORWARD", "filter", "FORWARD", "", &pass)
         && chain(FOUR, "HAHASCALE-SIZE", "mangle", "FORWARD", "", &size)
         && (!hide || chain(FOUR, "HAHASCALE-NAT", "nat", "POSTROUTING", "", &nat))
@@ -119,7 +121,7 @@ pub fn share_subnets(link: &str, subnets: &[String], hide: bool, stateful: bool)
         return false;
     }
     let list = subnets.join(", ");
-    let nat = if hide { format!("chain post {{\ntype nat hook postrouting priority 100; policy accept;\nip saddr 10.203.0.0/16 ip daddr {{ {list} }} oifname != \"{link}\" masquerade\n}}\n") } else { String::new() };
+    let nat = if hide { format!("chain post {{\ntype nat hook postrouting priority 100; policy accept;\nip saddr 10.203.0.0/16 ip daddr {{ {} }} oifname != \"{link}\" masquerade\n}}\n", hidden.join(", ")) } else { String::new() };
     let open = if stateful { String::new() } else { format!("oifname \"{link}\" ip saddr {{ {list} }} accept\n") };
     let mss = super::route::MTU - 40;
     nft(&format!("table ip hahascale_routes {{\nchain forward {{\ntype filter hook forward priority -10; policy accept;\n\

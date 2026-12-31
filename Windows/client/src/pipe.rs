@@ -1,5 +1,5 @@
 //! A local pipe between this program and its elevated adapter helper. Only
-//! mesh datagrams and a few fixed operations cross it. No paths or routes.
+//! mesh datagrams, a few fixed operations and private subnets cross it. No paths.
 use crate::sys::{bad, last, wide, Handle};
 use std::{
     io,
@@ -17,6 +17,8 @@ use windows_sys::Win32::{
 pub const MTU: usize = 1280;
 /// Datagrams waiting for a slow reader are dropped beyond this many bytes.
 const BACKLOG: usize = 256 * 1024;
+const SETUP: u16 = 16384;
+pub const SETUP_MAX: usize = 16000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]
@@ -39,6 +41,8 @@ const OPS: [Op; 10] =
 pub enum Frame<'a> {
     Op(Op),
     Packet(&'a [u8]),
+    /// Names and subnets for the adapter, see `adapter::Setup`.
+    Setup(&'a [u8]),
 }
 
 fn event(manual: bool) -> io::Result<Handle> {
@@ -61,7 +65,15 @@ pub struct Pipe {
 impl Pipe {
     pub fn listen(name: &str, user: &str) -> io::Result<Pipe> {
         // The helper of a stored approval runs as SYSTEM.
-        let access = wide(format!("D:P(D;;GA;;;NU)(A;;GA;;;{user})(A;;GRGW;;;SY)"));
+        Self::create(name, &format!("D:P(D;;GA;;;NU)(A;;GA;;;{user})(A;;GRGW;;;SY)"), FILE_FLAG_FIRST_PIPE_INSTANCE, 1)
+    }
+    /// For the command line: one of several, only for programs of this user.
+    pub fn serve(name: &str, user: &str, first: bool) -> io::Result<Pipe> {
+        let first = if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
+        Self::create(name, &format!("D:P(D;;GA;;;NU)(A;;GA;;;{user})"), first, 8)
+    }
+    fn create(name: &str, access: &str, first: u32, most: u32) -> io::Result<Pipe> {
+        let access = wide(access);
         let mut sd: PSECURITY_DESCRIPTOR = null_mut();
         // SAFETY: terminated strings; the descriptor is freed after its only use.
         unsafe {
@@ -75,9 +87,9 @@ impl Pipe {
             };
             let pipe = Handle::new(CreateNamedPipeW(
                 wide(format!(r"\\.\pipe\{name}")).as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | first,
                 PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
-                1,
+                most,
                 65536,
                 65536,
                 0,
@@ -125,6 +137,8 @@ impl Pipe {
                 Ok(0) if ok != 0 => Ok(n as usize),
                 Ok(0) => Err(last()),
                 Ok(_) => Err(io::ErrorKind::BrokenPipe.into()),
+                // It finished just before it was cancelled.
+                Err(_) if ok != 0 => Ok(n as usize),
                 Err(e) => Err(e),
             }
         }
@@ -133,11 +147,11 @@ impl Pipe {
         // SAFETY: see run.
         self.run(ms, |h, o| unsafe { ConnectNamedPipe(h, o) }).map(|_| ())
     }
-    fn read(&self, to: &mut [u8], ms: u32) -> io::Result<usize> {
+    pub fn read(&self, to: &mut [u8], ms: u32) -> io::Result<usize> {
         // SAFETY: see run.
         self.run(ms, |h, o| unsafe { ReadFile(h, to.as_mut_ptr(), to.len() as u32, null_mut(), o) })
     }
-    fn write(&self, mut data: &[u8], ms: u32) -> io::Result<()> {
+    pub fn write(&self, mut data: &[u8], ms: u32) -> io::Result<()> {
         while !data.is_empty() {
             // SAFETY: see run.
             let n = self.run(ms, |h, o| unsafe { WriteFile(h, data.as_ptr(), data.len() as u32, null_mut(), o) })?;
@@ -195,7 +209,7 @@ pub fn channel(pipe: Pipe) -> (Sender, Receiver) {
         loop {
             out.clear();
             {
-                let guard = crate::api::lock(&pump.queue);
+                let guard = crate::sys::lock(&pump.queue);
                 let mut q = pump.filled.wait_while(guard, |q| q.data.is_empty() && !q.closed).unwrap_or_else(|e| e.into_inner());
                 if q.closed {
                     break;
@@ -213,12 +227,12 @@ pub fn channel(pipe: Pipe) -> (Sender, Receiver) {
 }
 impl Sender {
     fn push(&self, head: u16, body: &[u8]) -> bool {
-        let mut q = crate::api::lock(&self.0.queue);
+        let mut q = crate::sys::lock(&self.0.queue);
         if q.closed {
             return false;
         }
         // Control traffic always fits.
-        if body.is_empty() || q.data.len() < BACKLOG {
+        if body.is_empty() || head >= SETUP || q.data.len() < BACKLOG {
             q.data.extend(head.to_be_bytes());
             q.data.extend(body);
             self.0.filled.notify_one();
@@ -229,11 +243,14 @@ impl Sender {
     pub fn send(&self, op: Op) -> bool {
         self.push(op as u16, &[])
     }
+    pub fn setup(&self, body: &[u8]) -> bool {
+        body.len() <= SETUP_MAX && self.push(SETUP + body.len() as u16, body)
+    }
     pub fn packet(&self, p: &[u8]) -> bool {
         !(28..=MTU).contains(&p.len()) || self.push(p.len() as u16, p)
     }
     pub fn close(&self) {
-        crate::api::lock(&self.0.queue).closed = true;
+        crate::sys::lock(&self.0.queue).closed = true;
         self.0.filled.notify_all();
         self.0.pipe.close();
     }
@@ -262,6 +279,13 @@ impl Receiver {
         if let Some(op) = OPS.iter().find(|v| **v as u16 == head) {
             self.at += 2;
             return Ok(Frame::Op(*op));
+        }
+        if (SETUP as usize..=SETUP as usize + SETUP_MAX).contains(&size) {
+            let size = size - SETUP as usize;
+            self.fill(2 + size, time)?;
+            let from = self.at + 2;
+            self.at = from + size;
+            return Ok(Frame::Setup(&self.data[from..self.at]));
         }
         if !(28..=MTU).contains(&size) {
             return Err(bad());

@@ -1,7 +1,6 @@
 //! A small page to look at this device, and on this computer also to change it.
 use crate::{
-    drive::linger,
-    http::{self, answer, plain, Head},
+    http::{self, answer, known_host, linger, plain, Head},
     service::{socket_path, Lines},
     text::L,
 };
@@ -31,16 +30,6 @@ fn service(request: &Value) -> Value {
         }
     }
     failed()
-}
-/// Another site must not reach this one through a name that it controls.
-pub fn known_host(head: &Head) -> bool {
-    let host = head.get("host").unwrap_or_default().to_lowercase();
-    let name = match host.rsplit_once(':') {
-        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
-        _ => &host,
-    };
-    name.parse::<std::net::Ipv4Addr>().is_ok() || name.starts_with('[') && name.ends_with(']')
-        || !name.is_empty() && !name.contains('.') || name.strip_suffix(crate::names::DOMAIN).is_some_and(|n| n.ends_with('.'))
 }
 /// key opens the page, and without one it cannot change anything.
 pub fn door(mut link: TcpStream, key: Option<&str>, readonly: bool) {

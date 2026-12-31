@@ -6,7 +6,7 @@
 
 这里是服务器中处理用户连接、互传、密码和注销的代码，供你检查。它不是完整的服务器，不能单独启动。管理后台、注册限制、公开链接和部署脚本没有公开。
 
-代码取自 2.2.0。服务器能看到什么，见 [隐私说明](../docs/PRIVACY.md)。
+代码取自 2.3.0。服务器能看到什么，见 [隐私说明](../docs/PRIVACY.md)。
 
 | 文件 | 作用 | 与服务器源代码的关系 |
 | --- | --- | --- |
@@ -45,7 +45,7 @@ node --test
 
 This is the server code that handles connections, transfers, passwords and closing an account, published for inspection. It is not a complete server and does not start on its own. The admin pages, registration limits, public links and deployment scripts are not published.
 
-The code is from 2.2.0. The [privacy notes](../docs/PRIVACY.md) list what the server can see.
+The code is from 2.3.0. The [privacy notes](../docs/PRIVACY.md) list what the server can see.
 
 | File | Purpose | Compared with the server source |
 | --- | --- | --- |

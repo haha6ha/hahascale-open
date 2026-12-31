@@ -10,7 +10,7 @@ use smoltcp::{
 };
 use socket2::{Domain, Socket, Type};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, UdpSocket},
 };
@@ -42,7 +42,7 @@ impl Target {
         SocketAddr::new(self.host, self.port)
     }
 }
-fn checksum(bytes: &[u8], mut s: u32) -> [u8; 2] {
+pub(crate) fn checksum(bytes: &[u8], mut s: u32) -> [u8; 2] {
     for pair in bytes.chunks(2) {
         s += u16::from_be_bytes([pair[0], pair.get(1).copied().unwrap_or(0)]) as u32;
     }
@@ -311,7 +311,7 @@ fn window_scale(packet: &[u8]) -> Option<u8> {
 
 /// The answer to a segment that has no connection here, so that the program
 /// behind it learns at once instead of waiting. Never answers a reset.
-fn reset(p: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn reset(p: &[u8]) -> Option<Vec<u8>> {
     let v6 = p[0] >> 4 == 6;
     let (h, addresses) = if v6 { (40, 8) } else { (20, 12) };
     let size = (h - addresses) / 2;
@@ -443,7 +443,15 @@ impl Tcp {
                 return Err(e);
             }
         }
-        let stream: TcpStream = socket.into();
+        Self::with(target, socket.into(), at, receive_bytes, send_bytes)
+    }
+    fn with(
+        target: Target,
+        stream: TcpStream,
+        at: u64,
+        receive_bytes: usize,
+        send_bytes: usize,
+    ) -> io::Result<Self> {
         let mut config = Config::new(HardwareAddress::Ip);
         let mut seed = [0; 8];
         getrandom::getrandom(&mut seed).map_err(|_| io::ErrorKind::Other)?;
@@ -666,18 +674,54 @@ impl Gateway {
         if !valid_inner(p, peer, true) {
             return;
         }
-        if at >= self.next_check {
-            let Ok(interfaces) = if_addrs::get_if_addrs() else {
-                return;
-            };
-            self.local = interfaces.into_iter().map(|i| i.ip()).collect();
-            self.next_check = at + 1000;
+        if !self.look(at) {
+            return;
         }
         let target = Target::parse(p);
         if self.local.contains(&target.host) {
             return;
         }
         self.route(p, target, target.address(), at);
+    }
+    /// Learns the addresses of this device. False if that is not possible.
+    fn look(&mut self, at: u64) -> bool {
+        if at >= self.next_check {
+            let Ok(interfaces) = if_addrs::get_if_addrs() else {
+                return false;
+            };
+            self.local = interfaces.into_iter().map(|i| i.ip()).collect();
+            self.next_check = at + 1000;
+        }
+        true
+    }
+    /// A checked TCP or UDP packet for a shared subnet, or for `server` instead
+    /// of the address in it. Never for this device itself.
+    pub fn carry(&mut self, p: &[u8], server: Option<IpAddr>, at: u64) {
+        let target = Target::parse(p);
+        let host = server.unwrap_or(target.host);
+        if server.is_none() && (!self.look(at) || self.local.contains(&host)) {
+            self.refused.extend(if p[9] == 6 { reset(p) } else { None });
+            return;
+        }
+        self.route(p, target, SocketAddr::new(host, target.port), at);
+    }
+    /// A checked TCP packet for this device. `open` gives the program's end of a
+    /// new connection, already connected.
+    pub fn answer(&mut self, p: &[u8], at: u64, open: impl FnOnce() -> io::Result<TcpStream>) {
+        self.segment(p, Target::parse(p), at, |target, receive, send| {
+            let stream = open()?;
+            stream.set_nonblocking(true)?;
+            let mut flow = Tcp::with(target, stream, at, receive, send)?;
+            (flow.connected, flow.pacer.syn_ack_at) = (true, at);
+            Ok(flow)
+        });
+    }
+    /// Ends the connections to all other ports.
+    pub fn keep_ports(&mut self, ports: &BTreeSet<u16>) {
+        let gone: Vec<_> = self.tcp.keys().filter(|t| !ports.contains(&t.port)).copied().collect();
+        for flow in gone.iter().filter_map(|t| self.tcp.remove(t)).collect::<Vec<_>>() {
+            self.refused.extend(flow.abort(0));
+        }
     }
     fn udp_flow(
         &mut self,
@@ -752,25 +796,29 @@ impl Gateway {
                 }
             }
         } else {
-            if let Some(flow) = self.tcp.get_mut(&target) {
+            self.segment(p, target, at, |target, receive, send| Tcp::new(target, addr, at, receive, send));
+        }
+    }
+    fn segment(&mut self, p: &[u8], target: Target, at: u64, open: impl FnOnce(Target, usize, usize) -> io::Result<Tcp>) {
+        let h = if target.host.is_ipv6() { 40 } else { 20 };
+        if let Some(flow) = self.tcp.get_mut(&target) {
+            flow.enqueue(p, at);
+            return;
+        }
+        if p[h + 13] & 0x17 == 2 && self.tcp_slot(at) {
+            let (receive, send) = if self.tcp.len() < TCP_FULL {
+                (TCP_WINDOW, self.send_window(p))
+            } else {
+                (TCP_SMALL, TCP_SMALL)
+            };
+            if let Ok(mut flow) = open(target, receive, send) {
                 flow.enqueue(p, at);
+                self.tcp.insert(target, flow);
                 return;
             }
-            if p[h + 13] & 0x17 == 2 && self.tcp_slot(at) {
-                let (receive, send) = if self.tcp.len() < TCP_FULL {
-                    (TCP_WINDOW, self.send_window(p))
-                } else {
-                    (TCP_SMALL, TCP_SMALL)
-                };
-                if let Ok(mut flow) = Tcp::new(target, addr, at, receive, send) {
-                    flow.enqueue(p, at);
-                    self.tcp.insert(target, flow);
-                    return;
-                }
-            }
-            if self.refused.len() < TCP_SLOTS {
-                self.refused.extend(reset(p));
-            }
+        }
+        if self.refused.len() < TCP_SLOTS {
+            self.refused.extend(reset(p));
         }
     }
     pub fn poll(&mut self, at: u64) -> Vec<Vec<u8>> {

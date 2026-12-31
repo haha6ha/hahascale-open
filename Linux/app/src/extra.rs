@@ -5,6 +5,7 @@ use crate::{
     say,
     text::{self, L},
 };
+use hahascale_serve::kube;
 use serde_json::{json, Value};
 use std::{
     env, fs,
@@ -59,6 +60,7 @@ pub(crate) fn get(args: &Args) -> bool {
         ("accept-dns", more["accept-dns"].clone()),
         ("accept-routes", more["accept-routes"].clone()),
         ("adapter", reply["adapter_always"].clone()),
+        ("advertise-connector", joined(&more["advertise-connector"], None)),
         ("advertise-exit-node", share.into()),
         ("advertise-routes", joined(&more["routes"], Some("cidr"))),
         ("advertise-tags", joined(&own(&reply)["tags"], None)),
@@ -296,14 +298,31 @@ pub fn licenses() -> bool {
     true
 }
 
+// -- a cluster ----------------------------------------------------------------
+fn kubeconfig(args: &Args) -> bool {
+    let (Some(name), Some(from)) = (args.item(1), args.text("from")) else {
+        stop(L("用法：hahascale configure kubeconfig 设备 --from=文件", "Usage: hahascale configure kubeconfig DEVICE --from=FILE"));
+    };
+    let row = device(&ask("status"), name);
+    let yaml = fs::read_to_string(from).unwrap_or_else(|e| stop(format!("{from}: {e}")));
+    let new = kube::rewrite(&yaml, words(&row, "ip")).unwrap_or_else(|e| stop(e));
+    let safe: String = words(&row, "name").chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+    let (folder, file) = (text::home().join(".kube"), format!("hahascale-{safe}.yaml"));
+    if !text::write(&folder, &file, Some(&new)) {
+        stop(say!("无法写入 {}", "Could not write {}", folder.join(&file).display()));
+    }
+    print!("{}", kube::describe(words(&row, "name"), &folder.join(&file).to_string_lossy()));
+    true
+}
+
 // -- the desktop -------------------------------------------------------------
 pub(crate) fn configure(args: &Args) -> bool {
     match args.item(0) {
         Some("systray") => {}
-        Some("kubeconfig") => stop(L("hahascale 没有 Kubernetes 集成，不需要这项设置。", "hahascale has no Kubernetes integration, so this does not apply.")),
+        Some("kubeconfig") => return kubeconfig(args),
         Some("synology" | "synology-cert" | "jetkvm") => stop(L("hahascale 没有这类设备的安装包，不需要这项设置。", "hahascale has no package for these devices, so this does not apply.")),
         Some("mac-vpn" | "sysext") => stop(L("这项设置只用于 macOS。", "This is for macOS only.")),
-        _ => stop(L("用法：hahascale configure systray --enable-startup", "Usage: hahascale configure systray --enable-startup")),
+        _ => stop(L("用法：hahascale configure systray --enable-startup，或 hahascale configure kubeconfig 设备 --from=文件", "Usage: hahascale configure systray --enable-startup, or hahascale configure kubeconfig DEVICE --from=FILE")),
     }
     let Some(value) = args.text("enable-startup") else {
         stop(L("请加 --enable-startup，关闭用 --enable-startup=false。", "Add --enable-startup, or --enable-startup=false to turn it off."));

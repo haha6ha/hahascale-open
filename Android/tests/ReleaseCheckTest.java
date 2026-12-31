@@ -13,8 +13,10 @@ public final class ReleaseCheckTest {
         byte[] bytes;
         boolean closed;
         int declared=-1;
+        String location;
+        public String getHeaderField(String name){return name.equals("Location")?location:super.getHeaderField(name);}
         Response(String text) throws IOException{
-            super(new URL(MANIFEST));
+            super(new URL(manifest(SITE)));
             bytes=text.getBytes(StandardCharsets.UTF_8);
         }
         public int getContentLength(){return declared;}
@@ -24,9 +26,13 @@ public final class ReleaseCheckTest {
         }
         public void disconnect(){closed=true;}
     }
+    private static byte[] sha(String text) throws IOException{
+        try{return java.security.MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8));}
+        catch(java.security.GeneralSecurityException e){throw new IOException(e);}
+    }
     private static String read(Response r) throws IOException{
         try{
-            return fetch(MANIFEST,url->{
+            return fetch(manifest(SITE),url->{
                 check(url.toString().equals("https://haha2.cc.cd/releases.json"));
                 return r;
             });
@@ -41,7 +47,13 @@ public final class ReleaseCheckTest {
     public static void main(String[] args) throws IOException{
         check(CURRENT.equals(args[0]));
         check(validVersion(CURRENT)&&validVersion("1.2.10")&&!validVersion("1208"));
-        check(DOWNLOADS.equals("https://haha2.cc.cd/downloads.html#android"));
+        check(manifest(GITHUB).equals("https://github.com/haha6ha/hahascale-open/releases/latest/download/releases.json"));
+        check(download(SITE,"2.3.0").equals("https://haha2.cc.cd/downloads/hahascale-Android-2.3.0-release.apk"));
+        check(download(GITHUB,"2.3.0").equals("https://github.com/haha6ha/hahascale-open/releases/download/v2.3.0/hahascale-Android-2.3.0-release.apk"));
+        fails(()->download(SITE,"../2.3.0"));
+        for(String good:Arrays.asList("https://github.com/a","https://objects.githubusercontent.com/a?b=c"))check(follows(new URL(good)));
+        for(String bad:Arrays.asList("http://github.com/a","https://github.com.evil.test/a","https://github.com@evil.test/a","https://x@github.com/",
+            "https://github.com:8443/a","https://evilgithubusercontent.com/","https://haha2.cc.cd/"))check(!follows(new URL(bad)));
         check(NOTICE.equals("https://haha2.cc.cd/api/release-notice"));
         check(!newer(CURRENT,CURRENT) && !newer("1.1.4",CURRENT));
         check(newer("1.2.10","1.2.9") && !newer("1.2.9","1.2.10"));
@@ -62,6 +74,23 @@ public final class ReleaseCheckTest {
         for(int code:new int[]{204,301,302,307,308,401,404,500}){
             Response redirect=new Response(sample);redirect.status=code;fails(()->read(redirect));
         }
+        // GitHub leads to its file host, and to nowhere else.
+        String[] next={"https://objects.githubusercontent.com/x"};
+        Open github=url->{
+            Response r=new Response(sample);
+            if(url.getHost().equals("github.com")){r.status=302;r.location=next[0];}
+            return r;
+        };
+        check(fetch(manifest(GITHUB),github).equals(sample));
+        ByteArrayOutputStream saved=new ByteArrayOutputStream();
+        String sum=String.format("%064x",new java.math.BigInteger(1,sha(sample)));
+        int size=sample.length();
+        save(download(GITHUB,"9.9.9"),size,sum,saved,github,n->check(n==100));
+        check(saved.toString().equals(sample));
+        fails(()->save(download(GITHUB,"9.9.9"),size+1,sum,saved,github,n->{}));
+        fails(()->save(download(GITHUB,"9.9.9"),size-1,sum,saved,github,n->{}));
+        fails(()->save(download(GITHUB,"9.9.9"),size,sum.replace(sum.charAt(0),'z'),saved,github,n->{}));
+        for(String bad:Arrays.asList("https://evil.test/x","http://github.com/x","https://github.com/again")){next[0]=bad;fails(()->fetch(manifest(GITHUB),github));}
         Response timeout=new Response(sample);timeout.timeOut=true;fails(()->read(timeout));
         Response large=new Response(sample);large.declared=MAX_BYTES+1;fails(()->read(large));
         Response chunked=new Response(sample+" ".repeat(MAX_BYTES-sample.length()));

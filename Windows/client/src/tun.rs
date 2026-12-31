@@ -1,6 +1,11 @@
 //! The temporary Wintun adapter with its address, routes and DNS servers.
 //! Runs only inside the elevated helper.
-use crate::sys::{bad, is_link, last, sha256, wide};
+use crate::{
+    adapter::Setup,
+    nrpt,
+    sys::{bad, is_link, last, sha256, wide},
+};
+use hahascale_runtime::subnet::Net;
 use std::{
     ffi::c_void,
     io,
@@ -33,6 +38,8 @@ const KNOWN: Ipv4Addr = Ipv4Addr::new(47, 103, 102, 223);
 pub const DLL: &str = "wintun.dll";
 const DLL_HASH: &str = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce";
 const DAD_PREFERRED: i32 = 4;
+/// A network that this computer is in itself stays first.
+const FAR: u32 = 5000;
 
 pub fn conflict() -> io::Error {
     io::ErrorKind::AddrInUse.into()
@@ -293,7 +300,7 @@ fn configure(id: u64, ip: IpAddr, len: u8, mtu: u32, tries: usize) -> io::Result
     }
     Err(other("The adapter's mesh route did not appear."))
 }
-fn change_route(id: u64, p: Prefix, add: bool) -> io::Result<()> {
+fn change_route(id: u64, p: Prefix, add: bool, metric: u32) -> io::Result<()> {
     // SAFETY: a plain structure filled here.
     unsafe {
         let mut row = MIB_IPFORWARD_ROW2::default();
@@ -308,7 +315,7 @@ fn change_route(id: u64, p: Prefix, add: bool) -> io::Result<()> {
         row.Publish = false;
         row.Immortal = false;
         row.Protocol = MIB_IPPROTO_NETMGMT;
-        row.Metric = 0;
+        row.Metric = metric;
         if add {
             return check(CreateIpForwardEntry2(&row));
         }
@@ -446,6 +453,8 @@ pub trait Adapter {
     fn write(&mut self, packet: &[u8]) -> io::Result<()>;
     /// Family 4 or 6 limits the exit, 0 allows both.
     fn exit(&mut self, on: bool, family: u8) -> io::Result<()>;
+    /// Names and subnets. What does not work is left out.
+    fn setup(&mut self, setup: &Setup) -> io::Result<()>;
 }
 pub struct Tun {
     driver: Driver,
@@ -456,6 +465,7 @@ pub struct Tun {
     v6: bool,
     family: u8,
     exit: Exit,
+    setup: Setup,
     stop: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
 }
@@ -488,6 +498,7 @@ impl Tun {
                 v6: false,
                 family: 0,
                 exit: Exit::default(),
+                setup: Setup::default(),
                 stop: Arc::default(),
                 reader: None,
             };
@@ -512,7 +523,7 @@ impl Tun {
     fn change(&mut self, f: impl FnOnce(&mut Exit, &mut dyn FnMut(Change) -> io::Result<()>) -> io::Result<()>) -> io::Result<()> {
         let (id, guid, v6) = (self.id, self.guid, self.family == 6);
         f(&mut self.exit, &mut |c| match c {
-            Change::Route(p, add) => change_route(id, p, add),
+            Change::Route(p, add) => change_route(id, p, add, 0),
             Change::Dns(on) => change_dns(&guid, on, v6),
         })
     }
@@ -585,12 +596,40 @@ impl Adapter for Tun {
         self.family = family;
         self.change(|e, f| e.enable(&wanted, f))
     }
+    fn setup(&mut self, setup: &Setup) -> io::Result<()> {
+        let prefix = |n: &Net| Prefix::new(n.address(), n.bits());
+        let mut result = Ok(());
+        for net in self.setup.nets.iter().filter(|n| !setup.nets.contains(n)) {
+            let _ = change_route(self.id, prefix(net), false, FAR);
+        }
+        let mut nets: Vec<Net> = self.setup.nets.iter().filter(|n| setup.nets.contains(n)).copied().collect();
+        for net in &setup.nets {
+            if !nets.contains(net) {
+                match change_route(self.id, prefix(net), true, FAR) {
+                    Ok(()) => nets.push(*net),
+                    e => result = e,
+                }
+            }
+        }
+        self.setup.nets = nets;
+        let whole: &[String] = if setup.names { &setup.whole } else { &[] };
+        if setup.names != self.setup.names || whole != self.setup.whole {
+            match nrpt::set(&self.guid, setup.names, whole) {
+                Ok(()) => (self.setup.names, self.setup.whole) = (setup.names, whole.to_vec()),
+                e => result = e,
+            }
+        }
+        result
+    }
 }
 impl Drop for Tun {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
         if let Some(t) = self.reader.take() {
             let _ = t.join();
+        }
+        if self.setup.names {
+            let _ = nrpt::set(&self.guid, false, &[]);
         }
         // Removing the adapter also removes whatever could not be undone.
         let _ = self.change(|e, f| e.disable(f));

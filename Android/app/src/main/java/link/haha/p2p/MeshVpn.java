@@ -20,7 +20,7 @@ import javax.net.ssl.SSLException;
  * Session credentials stay in this process. No password, session or ticket in Intents. */
 public final class MeshVpn extends VpnService {
     private static final String CHANNEL="haha-network",STOP="link.haha.p2p.stop";
-    private static final int NOTICE=907;
+    private static final int NOTICE=907,QUESTION=908;
     static final class Profile {
         final Api api;
         final String account,mode,network,role;
@@ -45,6 +45,12 @@ public final class MeshVpn extends VpnService {
     private static final class Run {
         final Profile profile;
         final ReconnectPolicy reconnect;
+        final RemoteSettings remote;
+        final MeshNetwork network;
+        /** The answer to a question of the user center, until it has been applied. */
+        volatile Boolean answer;
+        /** The subnets changed, so that the server hears of it at once. */
+        volatile boolean routes;
         volatile java.net.Socket connecting;
         volatile MeshSocket socket;
         volatile MeshLink link;
@@ -58,6 +64,7 @@ public final class MeshVpn extends VpnService {
         String ask(Object... fields){return NativeMesh.ask(engine,fields);}
         State state(){return new State(ask("STATE"));}
         volatile Thread thread;
+        volatile Thread settings;
         volatile String ip="";
         volatile I18n stage=CHECKING_ACCOUNT;
         volatile int attempt;
@@ -68,6 +75,13 @@ public final class MeshVpn extends VpnService {
         String detail(){return stage==RECONNECTING ? RECONNECTING.f(attempt) : stage.t();}
         Run(Context context,Profile p){
             profile=p;
+            SharedPreferences prefs=settings(context);
+            String key=p.api.origin+"#"+p.account;
+            remote=new RemoteSettings(new RemoteSettings.Store(){
+                public String read(){return prefs.getString(key,"");}
+                public void write(String text){prefs.edit().putString(key,text).apply();}
+            });
+            network=new MeshNetwork(prefs,key);
             reconnect=new ReconnectPolicy(AutoReconnect.enabled(context),AutoReconnect.seconds(context));
         }
         void cancel(){
@@ -185,6 +199,202 @@ public final class MeshVpn extends VpnService {
             r.ask("RESET");api.exitPreference(null);
         }
     }
+    private static SharedPreferences settings(Context context){
+        return context.getSharedPreferences("remote-settings",MODE_PRIVATE);
+    }
+    /** What the user center asks this device to open to others, or null. */
+    static String asked(Api api){
+        Run r=current;
+        return r!=null&&r.profile.api==api&&!r.ip.isEmpty()&&r.answer==null?question(r):null;
+    }
+    private static String question(Run r){
+        RemoteSettings remote=r.remote;
+        String name=remote.waiting();
+        if(RemoteSettings.OFFERS.contains(name))return r.ask("QUESTION",I18n.isChinese()?1:0,name,remote.asked(name));
+        return name==null?null:name.equals(RemoteSettings.PROVIDE)?REMOTE_EXIT.t()+"\n\n"+EXIT_PROVIDE_NOTE.t():
+            REMOTE_SUBNETS.f(String.valueOf(remote.asked(name)).replaceAll("[\\[\\]]",""));
+    }
+    static void answer(Api api,boolean yes){
+        Run r=current;
+        if(r==null||asked(api)==null)return;
+        r.answer=yes;
+        synchronized(r.remote){r.remote.notifyAll();}
+    }
+    /** Reports what is in use, and applies what the user center asks for. */
+    private void remote(Run r,int self,String id){
+        RemoteSettings remote=r.remote;
+        Profile p=r.profile;
+        Map<Integer,String> own=new LinkedHashMap<>();
+        String asked="";
+        long next=0,routes=0;
+        List<String[]> names=new ArrayList<>();
+        while(current==r&&r.settings==Thread.currentThread()&&!p.api.expired&&!Thread.currentThread().isInterrupted()){
+            try{
+                if(SystemClock.elapsedRealtime()>=next){
+                    // Sooner again after a failure, because others may use what is shared here only while the list is fresh.
+                    next=SystemClock.elapsedRealtime()+15000;
+                    JSONArray devices=p.api.call("devices",null).getJSONArray("devices");
+                    own.clear();names.clear();
+                    JSONArray rows=new JSONArray();
+                    String lock="";
+                    for(int i=0;i<devices.length();i++){
+                        JSONObject d=devices.optJSONObject(i);
+                        if(d==null)continue;
+                        int slot=MeshPackets.slot(d.optString("ip"));
+                        String six=d.optString("ipv6");
+                        if(slot>0&&(slot==self||allowedPeer(d,p.account))){
+                            rows.put(Api.obj("id",d.optString("id"),"name",d.optString("name"),"ip",d.optString("ip"),
+                                "ipv6",six,"user",p.account,"cert",text(d,"certName")));
+                            names.add(new String[]{d.optString("name").replaceAll("\\p{Cntrl}"," "),d.optString("ip")+(six.matches("[0-9a-f:]+")?","+six:"")});
+                        }
+                        if(id.equals(d.optString("id"))){asked=d.optString("settings");lock=text(d,"lock");}
+                        else if(allowedPeer(d,p.account)&&slot>0&&slot!=self&&own.size()<64)own.put(slot,d.optString("id"));
+                    }
+                    next+=45000;
+                    r.ask("DEVICES",exitAddress(self),lock,rows);
+                }
+                Boolean answer=r.answer;
+                if(answer!=null){
+                    String name=remote.waiting();
+                    if(name!=null){
+                        if(answer)remote.agree(name);
+                        remote.done(name,answer?apply(r,name,remote.asked(name),own)?null:"failed":"declined");
+                    }
+                    r.answer=null;
+                }
+                // The second report confirms what the first answer asked for.
+                for(int i=0;i<3&&remote.due(asked,used(r),SystemClock.elapsedRealtime());i++)
+                    if(!report(r,id,own))break;
+                notify(r);
+                // Within the lease of 30 seconds.
+                if(SystemClock.elapsedRealtime()>=routes||r.routes){
+                    r.routes=false;routes=SystemClock.elapsedRealtime()+20000;
+                    subnets(r,id);
+                }
+                r.network.use(this,r::ask,names);
+            }catch(InterruptedException ended){return;}
+            catch(Exception ignored){/* It is tried again soon. */}
+            synchronized(remote){
+                try{if(r.answer==null)remote.wait(5000);}
+                catch(InterruptedException ended){return;}
+            }
+        }
+    }
+    /** JSON null is not a text. */
+    private static String text(JSONObject row,String name){return row.isNull(name)?"":row.optString(name).replaceAll("\\p{Cntrl}","");}
+    private Map<String,Object> used(Run r){
+        int exit=r.state().selected;
+        Map<String,Object> used=new TreeMap<>();
+        used.put(RemoteSettings.SHIELDS,settings(this).getBoolean("shields",false));
+        used.put(RemoteSettings.EXIT,exit>0?exitAddress(exit):"");
+        used.put(RemoteSettings.PROVIDE,exit==-1);
+        used.put(RemoteSettings.UPDATES,UpdateNotice.automatic(this));
+        used.put(RemoteSettings.NAMES,r.network.on(RemoteSettings.NAMES));
+        used.put(RemoteSettings.ROUTES,r.network.on(RemoteSettings.ROUTES));
+        used.put(RemoteSettings.SUBNETS,r.network.offered());
+        String offers=r.ask("USED");
+        String[] v=offers==null?new String[0]:offers.split("\t");
+        for(int i=0;i+1<v.length;i+=2)used.put(v[i],v[i+1]);
+        return used;
+    }
+    /** Tells the server what this device shares, and learns the subnets of the others. */
+    private void subnets(Run r,String id)throws org.json.JSONException{
+        // The second time tells the server at once what the first answer changed.
+        for(int i=0;i<2;i++){
+            boolean shields=settings(this).getBoolean("shields",false);
+            JSONObject body=r.network.report(r::ask,id,shields);
+            if(body==null)return;
+            JSONObject reply;
+            // The last answer stays in use. Approvals end with the account or connection anyway.
+            try{reply=r.profile.api.call("tunnel/routes",body);}catch(Exception later){return;}
+            if(!r.network.answered(r::ask,reply,shields))return;
+        }
+    }
+    /** Whether something changed, so that another report is due. */
+    private boolean report(Run r,String id,Map<Integer,String> own)throws InterruptedException{
+        RemoteSettings remote=r.remote;
+        Map<String,Object> used=used(r);
+        JSONObject set;
+        String revision;
+        try{
+            JSONObject values=new JSONObject(used);
+            for(String name:RemoteSettings.OFFERS)if(used.containsKey(name))
+                values.put(name,new org.json.JSONTokener(String.valueOf(used.get(name))).nextValue());
+            JSONObject reply=r.profile.api.call("tunnel/settings",Api.obj("deviceId",id,"revision",remote.revision(),
+                "used",values,"problems",new JSONObject(remote.problems())));
+            set=reply.getJSONObject("set");revision=reply.getString("revision");
+            if(!revision.matches("([0-9a-f]{24})?"))throw new IOException();
+        }catch(Exception unsupported){
+            remote.failed(SystemClock.elapsedRealtime());
+            return false;
+        }
+        remote.answered(used,revision);
+        for(Iterator<String> names=set.keys();names.hasNext();){
+            String name=names.next();
+            Object value=set.opt(name);
+            boolean opens=false;
+            if(RemoteSettings.OFFERS.contains(name)){
+                value=r.ask("PLAIN",value instanceof String?JSONObject.quote((String)value):value);
+                if(value==null)value="";
+                String question=name.equals("serve")||name.equals("drive")?r.ask("QUESTION",0,name,value):null;
+                opens=question!=null&&!question.isEmpty();
+            }else if(value instanceof JSONArray){
+                List<String> list=new ArrayList<>();
+                for(int i=0;i<((JSONArray)value).length();i++)list.add(((JSONArray)value).optString(i));
+                value=list;
+            }
+            if(remote.take(name,value,used(r),opens))remote.done(name,apply(r,name,value,own)?null:"failed");
+        }
+        return set.length()>0;
+    }
+    private boolean apply(Run r,String name,Object value,Map<Integer,String> own)throws InterruptedException{
+        boolean on=Boolean.TRUE.equals(value);
+        Api api=r.profile.api;
+        switch(name){
+            case RemoteSettings.SHIELDS:
+                return settings(this).edit().putBoolean("shields",on).commit()&&r.ask("SHIELDS",on?1:0)!=null;
+            case RemoteSettings.NAMES:case RemoteSettings.ROUTES:case RemoteSettings.SUBNETS:
+                r.routes=true;
+                return r.network.save(name,value);
+            case RemoteSettings.UPDATES:return UpdateNotice.automatic(this,on);
+            case RemoteSettings.PROVIDE:
+                if(on)return choose(r,-1,own);
+                if(exitChoice(api)==-1)resetExit(api);
+                return true;
+            case RemoteSettings.EXIT:
+                if(!"".equals(value))return choose(r,MeshPackets.slot(String.valueOf(value)),own);
+                if(exitChoice(api)>0)resetExit(api);
+                return true;
+            default:
+                if(!RemoteSettings.OFFERS.contains(name)||r.ask("APPLY",name,value)==null)return false;
+                r.routes=true;
+                return true;
+        }
+    }
+    private boolean choose(Run r,int peer,Map<Integer,String> own)throws InterruptedException{
+        ExitClient link=r.exit;
+        if(link==null||peer>0&&!own.containsKey(peer)||peer==0)return false;
+        if(peer>0){
+            link.discover(new int[]{peer});
+            for(int i=0;i<40&&!link.offered(peer,0);i++)Thread.sleep(200);
+        }
+        boolean always=r.profile.api.saved();
+        if(!selectExit(r.profile.api,link,peer,own,peer>0?own.get(peer):null,null,always,0))return false;
+        if(always&&!AutoReconnect.enabled(this))AutoReconnect.save(this,true,AutoReconnect.seconds(this));
+        return true;
+    }
+    // The app asks once it is open. Until then a notification leads there.
+    private boolean questioned;
+    private void notify(Run r){
+        boolean open=r!=null&&r.remote.waiting()!=null;
+        if(questioned==open)return;
+        questioned=open;
+        NotificationManager manager=(NotificationManager)getSystemService(NOTIFICATION_SERVICE);
+        try{
+            if(open)manager.notify(QUESTION,plain(this,DEVICE_SETTINGS.t(),question(r)).setAutoCancel(true).build());
+            else manager.cancel(QUESTION);
+        }catch(RuntimeException ignored){/* The question in the app remains. */}
+    }
     static boolean allowedPeer(JSONObject device,String account){
         return device!=null&&account!=null&&account.equals(device.optString("owner"))&&
             Boolean.TRUE.equals(device.opt("tunnel"))&&Boolean.FALSE.equals(device.opt("shared"))&&
@@ -204,6 +414,15 @@ public final class MeshVpn extends VpnService {
     // device-bound directory governs each direction of cross-account exit use.
     private void directory(Run r,int link,int self,String id){
         for(String due;(due=NativeMesh.due(r.engine,link))!=null;){
+            if(due.startsWith("CALL\t")){
+                String[] call=due.split("\t",3);
+                try{r.ask("ANSWER",link,1,r.profile.api.call(call[1],new JSONObject(call[2])));}
+                catch(Exception failed){
+                    String why=failed instanceof Api.Problem?String.valueOf(failed.getMessage()):NET_RESET.t();
+                    r.ask("ANSWER",link,0,why.replaceAll("\\p{Cntrl}"," "));
+                }
+                continue;
+            }
             if(due.length()>3){
                 // Public links are made in the user center. A connected device opens them.
                 try{r.ask("LINKED",r.profile.api.call("links/device",
@@ -327,14 +546,19 @@ public final class MeshVpn extends VpnService {
         }
     }
     private static Notification notice(Context context,String status){return notice(context,"hahascale",status);}
-    private static Notification notice(Context context,String title,String status){
+    private static Notification.Builder plain(Context context,String title,String status){
         Notification.Builder b=Build.VERSION.SDK_INT>=26?Api26.builder(context):new Notification.Builder(context);
         int flags=PendingIntent.FLAG_UPDATE_CURRENT|(Build.VERSION.SDK_INT>=23?PendingIntent.FLAG_IMMUTABLE:0);
         Intent home=new Intent(context,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP|Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        b.setSmallIcon(R.drawable.vpn).setColor(Ui.PURPLE).setOngoing(true).setOnlyAlertOnce(true)
-            .setCategory(Notification.CATEGORY_SERVICE).setVisibility(Notification.VISIBILITY_PRIVATE)
+        b.setSmallIcon(R.drawable.vpn).setColor(Ui.PURPLE).setOnlyAlertOnce(true)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setContentTitle(title).setContentText(status)
             .setContentIntent(PendingIntent.getActivity(context,0,home,flags));
+        return b;
+    }
+    private static Notification notice(Context context,String title,String status){
+        Notification.Builder b=plain(context,title,status).setOngoing(true).setCategory(Notification.CATEGORY_SERVICE);
+        int flags=PendingIntent.FLAG_UPDATE_CURRENT|(Build.VERSION.SDK_INT>=23?PendingIntent.FLAG_IMMUTABLE:0);
         if(!systemManaged)b.addAction(R.drawable.vpn,STOP_VPN.t(),
             PendingIntent.getService(context,1,new Intent(context,MeshVpn.class).setAction(STOP),flags));
         return b.build();
@@ -446,6 +670,7 @@ public final class MeshVpn extends VpnService {
         if(running!=null){
             if(current==running)fail(running,VPN_STOPPED.t());else running.cancel();
         }
+        notify(null);
         stopForeground(true);super.onDestroy();
     }
     // Speeds and the traffic of this connection, once a second while the screen is on.
@@ -546,6 +771,7 @@ public final class MeshVpn extends VpnService {
     }
     static String exitAddress(int slot){return "10.203."+(slot>>8)+"."+(slot&255);}
     private void install(Run r,String ip,boolean full,int family)throws IOException,PackageManager.NameNotFoundException{
+        MeshNetwork.Shape shape=r.network.build();
         Builder builder=new Builder().setSession("hahascale")
             .setMtu(MeshPackets.MTU).addAddress(ip,32)
             .addAddress(MeshPackets.address6(MeshPackets.slot(ip)),128).setBlocking(false);
@@ -553,9 +779,15 @@ public final class MeshVpn extends VpnService {
             // Capture both families even in single-family mode. The blocked
             // family must not fall back to the device's physical default route.
             builder.addDisallowedApplication(getPackageName()).addRoute("0.0.0.0",0).addRoute("::",0);
-            if(family!=6)builder.addDnsServer("223.5.5.5").addDnsServer("1.1.1.1");
-            if(family!=4)builder.addDnsServer("2606:4700:4700::1111").addDnsServer("2400:3200::1");
-        }else builder.addRoute(MeshPackets.NETWORK,16).addRoute(MeshPackets.PREFIX6,112);
+            // Questions beside the exit would show the names that are visited.
+            if(shape.names&&family!=6)builder.addDnsServer("10.203.255.254").addSearchDomain("haha.internal");
+            else if(family!=6)builder.addDnsServer("223.5.5.5").addDnsServer("1.1.1.1");
+            if(family!=4&&!(shape.names&&family==0))builder.addDnsServer("2606:4700:4700::1111").addDnsServer("2400:3200::1");
+        }else{
+            builder.addRoute(MeshPackets.NETWORK,16).addRoute(MeshPackets.PREFIX6,112);
+            if(shape.names)builder.addDnsServer("10.203.255.254").addSearchDomain("haha.internal");
+            for(String net:shape.routes)builder.addRoute(net.split("/")[0],Integer.parseInt(net.split("/")[1]));
+        }
         // The engine keeps its own copy. The previous interface stays until then.
         if(current!=r)throw new IOException();
         try(ParcelFileDescriptor replacement=builder.establish()){
@@ -578,6 +810,12 @@ public final class MeshVpn extends VpnService {
         String name=Build.MODEL==null?"Android":Build.MODEL.trim().replaceAll("[\\p{Cc}\\p{Cf}]","");
         if(name.isEmpty()||name.length()>60)name="Android";
         String identity=installation(p),publicKey=publicKey(r);
+        // A phone that cannot read its device lock must not connect without it.
+        if(r.ask("STATION",new java.io.File(getFilesDir(),"offers/"+identity),
+                new java.io.File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),"hahascale"))==null){
+            if(current!=r)return;
+            throw new Transport.Failure(KEYS_DAMAGED);
+        }
         if(current!=r)return;
         JSONObject ticket=p.api.call("tunnel/ticket",ticketRequest(identity,name,publicKey));
         String ip=ticket.getString("ip"),id=ticket.getString("id");
@@ -635,6 +873,7 @@ public final class MeshVpn extends VpnService {
                 }
             }finally{
                 r.pings=null;r.exit=null;r.ip="";r.link=null;
+                if(r.settings!=null)r.settings.interrupt();
                 r.ask("LOST",link);
                 connection.close();
                 try{writer.join(1000);reader.join(1000);}catch(InterruptedException ignored){}
@@ -664,6 +903,9 @@ public final class MeshVpn extends VpnService {
         if(saved==null)saved="-";
         else if(!saved.matches("[0-9a-z:]{1,192}"))saved="invalid";
         if(r.ask("START",id,scope==null?"-":scope,saved)==null)throw new IOException();
+        r.ask("SHIELDS",settings(this).getBoolean("shields",false)?1:0);
+        r.network.fresh();
+        r.network.use(this,r::ask,new ArrayList<>());
         r.ask("LINKS",new java.io.File(getFilesDir(),"links"));
         r.localDevice=id;
     }
@@ -674,6 +916,8 @@ public final class MeshVpn extends VpnService {
         r.pings=new MeshPing(r.engine);
         r.stage=RELAY;r.ip=ip;
         new Thread(()->directory(r,link,self,id),"haha-exit-devices").start();
+        r.settings=new Thread(()->remote(r,self,id),"haha-settings");
+        r.settings.start();
     }
     private static void send(Run r,MeshSocket connection,int link){
         byte[] data=new byte[16384];

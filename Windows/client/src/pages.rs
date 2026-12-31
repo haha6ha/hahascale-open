@@ -143,8 +143,11 @@ fn every_page_draws() {
     a.light = false;
     save(&mut a, "14-home-dark", W, H);
     a.light = true;
-    a.release = Some(crate::api::Release { version: (9, 9, 9), words: ["修复断网后无法重连，请尽快更新。".into(), "Fixes reconnecting after a network loss.".into()] });
+    a.release = Some(crate::api::Release { version: (9, 9, 9), found: None, words: ["修复断网后无法重连，请尽快更新。".into(), "Fixes reconnecting after a network loss.".into()] });
     save(&mut a, "14-update", W, H);
+    a.updating = Some(45);
+    save(&mut a, "14-update-download", W, H);
+    a.updating = None;
     a.tap("稍后");
     assert!(a.release.is_none());
     a.put("search", "nas");
@@ -208,7 +211,7 @@ fn every_page_draws() {
     a.vpn_settings();
     save(&mut a, "33-vpn", W, H);
     a.open_account();
-    for (n, name) in ["语言", "主题", "Windows 选项", "网络显示名", "Windows 登录有效期"].iter().enumerate() {
+    for (n, name) in ["语言", "主题", "Windows 选项", "网络显示名", "Windows 登录有效期", "更新来源"].iter().enumerate() {
         a.tap(name);
         save(&mut a, &format!("4{n}-option"), W, H);
         a.open_account();
