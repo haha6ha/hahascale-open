@@ -52,7 +52,10 @@ function Get-Notices{
             if(!$p.source -or "$($p.name) v$($p.version)" -notin $used -or !$crates.Add("$name  $($p.license)  $($p.repository)")){continue}
             $files=@(Get-ChildItem -LiteralPath (Split-Path -Parent $p.manifest_path) -File | Where-Object Name -match '^(LICENSE|COPYING|UNLICENSE|NOTICE)')
             # A crate that comes without one.
-            if(!$files.Count){$files=@(Get-Item -LiteralPath "$PSScriptRoot\..\Native\licenses\$($p.name)-$($p.version).txt")}
+            if(!$files.Count){$files=@(Get-Item -LiteralPath $(
+                if($p.license -in 'Apache-2.0','MIT OR Apache-2.0'){"$(Split-Path -Parent (Split-Path -Parent $p.manifest_path))\aead-0.6.1\LICENSE-APACHE"}
+                else{"$PSScriptRoot\..\Native\licenses\$($p.name)-$($p.version).txt"}
+            ))}
             foreach($f in $files){
                 $text=(Get-Content -Raw -LiteralPath $f.FullName).ReplaceLineEndings("`n").Trim()
                 if(!$texts.ContainsKey($text)){$texts[$text]=[Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)}
