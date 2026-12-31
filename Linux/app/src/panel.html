@@ -1,0 +1,59 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>hahascale</title>
+<style>
+:root{color-scheme:light dark;--line:#8883;--soft:#8889}
+body{font:15px/1.5 system-ui,sans-serif;max-width:640px;margin:0 auto;padding:24px 16px}
+h1{font-size:20px;margin:0}header{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:16px}
+section{border-top:1px solid var(--line);padding:12px 0}
+label,.row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:7px 0}
+.soft{color:var(--soft)}button,select{font:inherit;padding:5px 14px;border-radius:8px;border:1px solid var(--line);max-width:60%}
+input{width:18px;height:18px}#error{color:#c33}
+</style></head><body>
+<header><div><h1>hahascale</h1><div class="soft" id="who"></div></div><button id="power" hidden></button></header>
+<div id="error" role="alert"></div>
+<section><div class="row"><span id="t-ip"></span><b id="ip"></b></div><label><span id="t-exit"></span><select id="exit"></select></label></section>
+<section id="switches"></section><section id="devices"></section>
+<script>
+const zh=navigator.language.startsWith('zh'),L=(a,b)=>zh?a:b,$=id=>document.getElementById(id);
+document.documentElement.lang=zh?'zh-CN':'en';
+const key=location.hash.slice(1);
+const state={on:L('已连接','Connected'),down:L('已断开','Disconnected'),out:L('未登录','Signed out'),login:L('等待登录','Waiting for sign-in'),waiting:L('正在重连','Reconnecting'),connecting:L('正在重连','Reconnecting')};
+$('t-ip').textContent='IP';$('t-exit').textContent=L('出口节点','Exit node');
+let busy=false,shown='';
+async function call(path,body){
+  const r=await fetch(path,{method:body?'POST':'GET',headers:key?{'X-Key':key}:{},body:body&&JSON.stringify(body)});
+  if(!r.ok)throw Error(r.status===403?L('请使用 hahascale web 显示的完整网址打开。','Open the full address that hahascale web printed.'):r.statusText);
+  return r.json();
+}
+async function change(body){
+  busy=true;for(const x of document.querySelectorAll('button,select,input'))x.disabled=true;
+  let error='';
+  try{error=(await call('set',body)).error||'';}catch(e){error=e.message;}
+  busy=false;shown='';await load();if(error)$('error').textContent=error;
+}
+function row(name,value){const d=document.createElement('div');d.className='row';const a=document.createElement('span'),b=document.createElement('span');a.textContent=name;b.textContent=value;b.className='soft';d.append(a,b);return d;}
+function toggle(name,on,body,off){const l=document.createElement('label'),s=document.createElement('span'),i=document.createElement('input');s.textContent=name;i.type='checkbox';i.checked=on;i.disabled=off;i.onchange=()=>change(body(i.checked));l.append(s,i);return l;}
+function draw(s){
+  const off=s.readonly,on=s.state==='on',x=s.extra||{};
+  $('who').textContent=[state[s.state]||s.state,s.user].filter(Boolean).join(' · ');$('error').textContent=s.error||s.note||'';
+  $('ip').textContent=s.ip||'–';
+  $('power').hidden=off||s.state==='out'||s.state==='login';$('power').textContent=on?L('断开','Disconnect'):L('连接','Connect');$('power').disabled=false;
+  $('power').onclick=()=>change({do:on?'down':'up'});
+  const e=$('exit');e.replaceChildren(new Option(L('无','None'),''),new Option(L('本机作为出口','Offer this device'),'share'));
+  const rows=(s.devices||[]).filter(d=>!d.me);
+  for(const d of rows)if(d.exit||d.ip===s.exit.ip)e.add(new Option(d.name,d.ip));
+  e.value=s.exit?.ip||'';e.disabled=off||!on;e.onchange=()=>change({do:'set',exit:e.value});
+  const extra=k=>v=>({do:'set',extra:{[k]:v}});
+  $('switches').replaceChildren(
+    toggle(L('虚拟网卡','Adapter'),s.adapter_wanted,v=>({do:'set',adapter:v?'always':'off'}),off),
+    toggle(L('拒绝其他设备连入','Refuse incoming connections'),s.shields,v=>({do:'set',shields:v}),off),
+    toggle(L('使用其他设备的子网','Use subnets of other devices'),!!x['accept-routes'],extra('accept-routes'),off),
+    toggle(L('设备名解析','Device names'),!!x['accept-dns'],extra('accept-dns'),off));
+  $('devices').replaceChildren(...rows.sort((a,b)=>b.online-a.online||a.name.localeCompare(b.name)).map(d=>row(d.name+'  '+d.ip,d.online?(d.direct?L('直连','Direct'):d.relayed?L('中继','Relay'):L('在线','Online')):L('离线','Offline'))));
+}
+async function load(){
+  if(busy)return;
+  try{const s=await call('status'),t=JSON.stringify(s);if(t!==shown&&!busy&&document.activeElement!==$('exit')){shown=t;draw(s);}}catch(e){$('error').textContent=e.message;shown='';}
+}
+load();setInterval(load,3000);
+</script></body></html>

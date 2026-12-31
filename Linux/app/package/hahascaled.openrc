@@ -1,0 +1,11 @@
+#!/sbin/openrc-run
+description="hahascale private network"
+command=/opt/hahascale/hahascale
+command_args=service
+supervisor=supervise-daemon
+respawn_delay=5
+
+depend() {
+    need localmount
+    after net firewall
+}

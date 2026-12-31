@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+ <vendor>hahascale</vendor>
+ <vendor_url>https://haha2.cc.cd</vendor_url>
+ <icon_name>hahascale</icon_name>
+ <action id="cc.cd.haha2.hahascale.service">
+  <description>Start the hahascale background service</description>
+  <description xml:lang="zh_CN">启动 hahascale 后台服务</description>
+  <message>Authentication is required to let hahascale connect in the background</message>
+  <message xml:lang="zh_CN">hahascale 在后台保持连接需要管理员授权</message>
+  <defaults>
+   <allow_any>auth_admin</allow_any>
+   <allow_inactive>auth_admin</allow_inactive>
+   <allow_active>auth_admin</allow_active>
+  </defaults>
+  <annotate key="org.freedesktop.policykit.exec.path">@FOLDER@/hahascale</annotate>
+  <annotate key="org.freedesktop.policykit.exec.argv1">service</annotate>
+ </action>
+</policyconfig>

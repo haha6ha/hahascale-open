@@ -1,0 +1,46 @@
+[package]
+name = "hahascale"
+version = "2.2.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[features]
+# Tests only: a local control server, bridge and folders, named by HAHA_* variables.
+fixture = []
+window = ["dep:gtk"]
+
+[dependencies]
+hahascale-core = { path = "../../Native", features = ["pair"] }
+hahascale-links = { path = "../../Native/Links" }
+hahascale-runtime = { path = "../../Native/Runtime", default-features = false, features = ["hosted"] }
+serde_json = "1"
+sha2 = "0.10"
+getrandom = "0.2"
+base64 = "0.22"
+libc = "0.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+russh = { version = "0.67", default-features = false, features = ["ring"] }
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync", "macros"] }
+qrcodegen = "1"
+ring = "0.17"
+idna = "1"
+gtk = { version = "0.18", optional = true }
+
+[[bin]]
+name = "hahascale"
+path = "src/main.rs"
+
+[[bin]]
+name = "hahascale-window"
+path = "src/window/main.rs"
+required-features = ["window"]
+
+[profile.release]
+panic = "abort"
+lto = "fat"
+strip = true
+codegen-units = 1
+opt-level = "s"

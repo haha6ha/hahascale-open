@@ -1,0 +1,52 @@
+[package]
+name = "hahascale-android"
+version = "2.1.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.75"
+publish = false
+
+[lib]
+name = "hahascale_net"
+crate-type = ["cdylib"]
+
+[dependencies]
+hahascale-core = { path = "..", features = ["modern"] }
+hahascale-links = { path = "../Links" }
+hahascale-runtime = { path = "../Runtime", default-features = false, features = ["hosted"] }
+if-addrs = "0.14"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Every packet passes through the cipher.
+[profile.release.package.hahascale-core]
+opt-level = 3
+
+[profile.release.package.aes]
+opt-level = 3
+
+[profile.release.package.aes-gcm]
+opt-level = 3
+
+[profile.release.package.ctr]
+opt-level = 3
+
+[profile.release.package.ghash]
+opt-level = 3
+
+[profile.release.package.polyval]
+opt-level = 3
+
+[profile.release.package.scrypt]
+opt-level = 3
+
+[profile.release.package.salsa20]
+opt-level = 3

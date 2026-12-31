@@ -1,0 +1,10 @@
+[package]
+name = "secure-interop"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+hahascale-core = { path = "../../../../Native", features = ["modern"] }
+
+[workspace]

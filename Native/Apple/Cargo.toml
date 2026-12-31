@@ -1,0 +1,18 @@
+[package]
+name = "hahascale-apple"
+version = "2.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "hahascale_apple"
+crate-type = ["staticlib"]
+
+[dependencies]
+hahascale-runtime = { path = "../Runtime" }
+
+[profile.release]
+panic = "abort"
+lto = "thin"
+strip = true

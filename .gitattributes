@@ -1,0 +1,7 @@
+*.sh text eol=lf
+*.ps1 text eol=crlf
+*.dll binary
+*.ico binary
+*.otf binary
+# Its checksum is verified when packaging.
+Fonts/OFL.txt -text

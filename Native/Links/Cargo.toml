@@ -1,0 +1,20 @@
+[package]
+name = "hahascale-links"
+version = "2.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+# The device side of public links, the same on every system.
+[dependencies]
+hahascale-core = { path = ".." }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+scrypt = { version = "0.11", default-features = false }
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync", "macros"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+
+[profile.release]
+panic = "abort"
+strip = true

@@ -1,0 +1,26 @@
+# Build tools and results
+/.tools/
+/dist/
+target/
+/Android/bin/
+/Windows/obj/
+/Windows/setup/obj/
+__pycache__/
+*.pyc
+
+# macOS and iOS
+.build/
+DerivedData/
+xcuserdata/
+.DS_Store
+
+# Signing files and secrets. Never commit these.
+*.p12
+*.pfx
+*.p8
+*.pem
+*.key
+*.keystore
+*.jks
+*.mobileprovision
+.env*

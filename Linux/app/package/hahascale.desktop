@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=hahascale
+Comment=Connect to your private network and manage devices
+Comment[zh_CN]=连接私人网络并管理设备
+Exec=hahascale --gui
+Icon=hahascale
+Terminal=false
+Categories=Network;
+Keywords=VPN;P2P;
+StartupWMClass=hahascale
