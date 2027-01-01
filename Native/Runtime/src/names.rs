@@ -2,12 +2,40 @@
 //! edit a list of the system send their questions for `haha.internal` here.
 use std::{
     collections::BTreeMap,
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
 pub const DOMAIN: &str = "haha.internal";
 /// No device can have this address, and nothing sent to it leaves this device.
 pub const RESOLVER: Ipv4Addr = Ipv4Addr::new(10, 203, 255, 254);
+/// Questions for the name of a mesh address, 10.203.0.0/16 and fd73:6861:6861::/48.
+pub const REVERSE: [&str; 2] = ["203.10.in-addr.arpa", "1.6.8.6.1.6.8.6.3.7.d.f.ip6.arpa"];
+
+/// The address in a question below REVERSE.
+fn reversed(name: &str) -> Option<IpAddr> {
+    if let Some(v) = name.strip_suffix(".in-addr.arpa") {
+        let text: Vec<_> = v.rsplit('.').collect();
+        return text.join(".").parse().ok().map(IpAddr::V4);
+    }
+    let v: Vec<_> = name.strip_suffix(".ip6.arpa")?.rsplit('.').collect();
+    if v.len() != 32 || v.iter().any(|d| d.len() != 1) {
+        return None;
+    }
+    u128::from_str_radix(&v.concat(), 16).ok().map(|v| Ipv6Addr::from(v).into())
+}
+/// The label of an address whose device has no name of its own: 10-203-0-5.
+fn numbered(ip: &IpAddr) -> Option<String> {
+    let [a, b] = match ip {
+        IpAddr::V4(v) => [v.octets()[2], v.octets()[3]],
+        IpAddr::V6(v) if v.segments()[3..7] == [0; 4] => v.segments()[7].to_be_bytes(),
+        _ => return None,
+    };
+    Some(format!("10-203-{a}-{b}"))
+}
+fn number(label: &str) -> Option<IpAddr> {
+    let ip: Ipv4Addr = label.replace('-', ".").parse().ok()?;
+    (ip.octets()[..2] == [10, 203] && !label.contains('.')).then_some(ip.into())
+}
 
 /// The name as one label, which may have letters of any language. None if nothing usable is left.
 pub fn label(name: &str) -> Option<String> {
@@ -75,6 +103,8 @@ pub fn encoded(label: &str) -> String {
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Names {
     labels: BTreeMap<String, Vec<IpAddr>>,
+    /// The label of an address.
+    back: BTreeMap<IpAddr, String>,
     /// Whole names outside of our domain that lead into the mesh.
     whole: BTreeMap<String, Vec<IpAddr>>,
 }
@@ -87,9 +117,10 @@ impl Names {
                 found.entry(label).or_default().push(ips);
             }
         }
-        let single = found.into_iter().filter(|(_, v)| v.len() == 1);
-        let labels = single.flat_map(|(name, v)| [(encoded(&name), v[0].clone()), (name, v[0].clone())]).collect();
-        Self { labels, whole: BTreeMap::new() }
+        found.retain(|_, v| v.len() == 1);
+        let back = found.iter().flat_map(|(name, v)| v[0].iter().map(|ip| (*ip, encoded(name)))).collect();
+        let labels = found.into_iter().flat_map(|(name, v)| [(encoded(&name), v[0].clone()), (name, v[0].clone())]).collect();
+        Self { labels, back, whole: BTreeMap::new() }
     }
     /// Lower-case names such as `example.com`. Names below them are not ours.
     pub fn with_whole(mut self, names: impl IntoIterator<Item = (String, Vec<IpAddr>)>) -> Self {
@@ -99,10 +130,18 @@ impl Names {
     /// The answer to a question, or None if it is not about our domain. An unknown name does not exist.
     pub fn answer(&self, q: &[u8]) -> Option<Vec<u8>> {
         let (name, end) = question(q)?;
+        if REVERSE.iter().any(|zone| name.strip_suffix(zone).is_some_and(|v| v.ends_with('.'))) {
+            return Some(self.name_of(&name, q, end));
+        }
+        let numbers: Vec<IpAddr>;
         let ips = match (self.whole.get(&name), name.strip_suffix(DOMAIN)) {
             (Some(ips), _) => Some(ips),
             (None, Some("")) => Some(const { &Vec::new() }),
-            (None, Some(host)) => self.labels.get(host.strip_suffix('.')?),
+            (None, Some(host)) => {
+                let host = host.strip_suffix('.')?;
+                numbers = number(host).into_iter().collect();
+                self.labels.get(host).or((!numbers.is_empty()).then_some(&numbers))
+            }
             (None, None) => return None,
         };
         let kind = u16::from_be_bytes([q[end - 4], q[end - 3]]);
@@ -122,6 +161,27 @@ impl Names {
         }
         out[6..12].copy_from_slice(&[(count >> 8) as u8, count as u8, 0, 0, 0, 0]);
         Some(out)
+    }
+    /// Programs and Windows itself wait for many seconds when nobody answers this.
+    fn name_of(&self, name: &str, q: &[u8], end: usize) -> Vec<u8> {
+        let label = reversed(name).and_then(|ip| self.back.get(&ip).cloned().or_else(|| numbered(&ip)));
+        let mut out = q[..end].to_vec();
+        out[2] = 0x84 | q[2] & 1;
+        out[3] = 0x80 | if label.is_none() { 3 } else { 0 };
+        out[6..12].fill(0);
+        let kind = u16::from_be_bytes([q[end - 4], q[end - 3]]);
+        if let Some(label) = label.filter(|_| matches!(kind, 12 | 255)) {
+            let mut data = Vec::new();
+            for part in std::iter::once(label.as_str()).chain(DOMAIN.split('.')) {
+                data.push(part.len() as u8);
+                data.extend(part.bytes());
+            }
+            data.push(0);
+            out[7] = 1;
+            out.extend([0xc0, 12, 0, 12, 0, 1, 0, 0, 0, 30, 0, data.len() as u8]);
+            out.extend(data);
+        }
+        out
     }
 }
 /// The name of the only question in lower case, and where it ends.
@@ -168,6 +228,30 @@ pub(crate) mod tests {
         }
         q.extend([0, 0, kind, 0, 1]);
         q
+    }
+    #[test]
+    fn addresses_have_names() {
+        let (v4, v6): (IpAddr, IpAddr) = ("10.203.1.5".parse().unwrap(), "fd73:6861:6861::105".parse().unwrap());
+        let names = Names::new(&[("客厅".into(), vec![v4, v6]), ("HAHA".into(), vec!["10.203.0.12".parse().unwrap()]), ("haha".into(), vec!["10.203.0.22".parse().unwrap()])]);
+        let name = |q: &str| {
+            let a = names.answer(&ask(q, 12))?;
+            assert_eq!((a[3] & 15, a[7]), (0, 1), "{q}");
+            let data = &a[ask(q, 12).len() + 12..];
+            assert_eq!(a[a.len() - data.len() - 1] as usize, data.len());
+            Some(question(&[&[0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0], data, &[0, 12, 0, 1]].concat()).unwrap().0)
+        };
+        let own = format!("{}.haha.internal", encoded("客厅"));
+        let six = format!("5.0.1.0.{}{}", "0.".repeat(16), REVERSE[1]);
+        assert_eq!((name("5.1.203.10.IN-ADDR.ARPA"), name(&six)), (Some(own.clone()), Some(own)));
+        // Devices with the same name, and those that are not in the list. The name leads back.
+        assert_eq!(name("12.0.203.10.in-addr.arpa").as_deref(), Some("10-203-0-12.haha.internal"));
+        let a = names.answer(&ask("10-203-0-12.haha.internal", 1)).unwrap();
+        assert_eq!((a[7], &a[a.len() - 4..]), (1, &[10, 203, 0, 12][..]));
+        for (q, kind) in [("x.0.203.10.in-addr.arpa", 12), ("0.203.10.in-addr.arpa", 12), ("1.1.0.203.10.in-addr.arpa", 12), ("10-203-0-300.haha.internal", 1), ("10-204-0-1.haha.internal", 1)] {
+            assert_eq!(names.answer(&ask(q, kind)).map(|a| (a[3] & 15, a[7])), Some((3, 0)), "{q}");
+        }
+        assert_eq!(names.answer(&ask("5.1.203.10.in-addr.arpa", 1)).map(|a| (a[3] & 15, a[7])), Some((0, 0)));
+        assert!(names.answer(&ask("5.1.168.192.in-addr.arpa", 12)).is_none() && names.answer(&ask("1.1203.10.in-addr.arpa", 12)).is_none());
     }
     #[test]
     fn labels() {

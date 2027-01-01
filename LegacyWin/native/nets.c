@@ -88,9 +88,12 @@ static void names(const ClassicSnapshot *s,int on) {
         text[0]=0;
         for (int i=0;i<s->count;i++) {
             int twice=!all[i][0];
-            /* Two devices with the same name both go without it. */
+            /* Two devices with the same name both go without it. They get one made of
+             * the address, so that asking for the name of an address never waits. */
             for (int j=0;j<s->count;j++) twice|=j!=i && !strcmp(all[i],all[j]);
-            if (!twice) n+=sprintf(text+n,"10.203.%d.%d %s\n",s->devices[i].slot>>8,s->devices[i].slot&255,all[i]);
+            int a=s->devices[i].slot>>8,b=s->devices[i].slot&255;
+            if (twice) n+=sprintf(text+n,"10.203.%d.%d 10-203-%d-%d.haha.internal\n",a,b,a,b);
+            else n+=sprintf(text+n,"10.203.%d.%d %s\n",a,b,all[i]);
         }
     }
     hosts_write(n?text:NULL);

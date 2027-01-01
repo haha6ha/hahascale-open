@@ -983,7 +983,7 @@ dependencies = [
 
 [[package]]
 name = "hahascale"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "base64",
  "getrandom 0.2.17",
@@ -1045,7 +1045,7 @@ dependencies = [
 
 [[package]]
 name = "hahascale-serve"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "hahascale-links",
  "hahascale-runtime",

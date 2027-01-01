@@ -11,7 +11,7 @@ import javax.net.ssl.HttpsURLConnection;
 /** Public release information. Never use the API transport, a saved origin or a manifest URL. */
 final class ReleaseCheck {
     private ReleaseCheck() {}
-    static final String CURRENT="2.3.0";
+    static final String CURRENT="2.4.0";
     /** The words of the setting. The addresses are never taken from a manifest. */
     static final String SITE="site",GITHUB="github";
     static final String RELEASES="https://github.com/haha6ha/hahascale-open/releases/";

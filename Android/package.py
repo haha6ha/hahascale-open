@@ -17,8 +17,8 @@ MAIN = ROOT / "Android/app/src/main"
 SRC = MAIN / "java/link/haha/p2p"
 NATIVE = ROOT / "Native/Android"
 ABIS = {"arm64-v8a": (2, 183), "armeabi-v7a": (1, 40), "x86": (1, 3), "x86_64": (2, 62)}
-VERSION = "2.3.0"
-CODE = 2300
+VERSION = "2.4.0"
+CODE = 2400
 OFFICIAL = "link.haha.p2p.app"
 
 

@@ -272,7 +272,8 @@ impl Extras {
         let path = Path::new(names::FILE);
         let done = if wanted {
             self.hosts = true;
-            names::write(path, Some(&self.listed), &crate::api::host_name())
+            let all = [&self.listed[..], &names::numbered(rows, &self.listed)].concat();
+            names::write(path, Some(&all), &crate::api::host_name())
         } else {
             !std::mem::take(&mut self.hosts) || names::write(path, None, "")
         };

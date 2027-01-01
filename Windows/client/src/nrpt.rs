@@ -1,7 +1,7 @@
-//! Sends questions for our own domain to the tunnel, and nothing else: one rule in the
+//! Sends questions for our own domain and addresses to the tunnel, and nothing else: one rule in the
 //! name resolution policy table of Windows. Runs only inside the elevated helper.
 use crate::sys::{last, wide};
-use hahascale_runtime::names::{DOMAIN, RESOLVER};
+use hahascale_runtime::names::{DOMAIN, RESOLVER, REVERSE};
 use std::io;
 use windows_sys::{
     core::GUID,
@@ -31,6 +31,7 @@ pub fn set(adapter: &GUID, on: bool, whole: &[String]) -> io::Result<()> {
     let result = if on {
         // With a dot in front, everything below a name. The list ends with an empty one.
         let mut domain = text(&format!(".{DOMAIN}"));
+        REVERSE.iter().for_each(|n| domain.extend(text(&format!(".{n}"))));
         whole.iter().for_each(|n| domain.extend(text(n)));
         domain.extend([0, 0]);
         put(RULE, "Version", REG_DWORD, &2u32.to_ne_bytes())

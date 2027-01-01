@@ -45,6 +45,12 @@ pub fn list(rows: &[Device]) -> Vec<(String, String)> {
     let six = single.iter().filter(|(_, d)| d[0].ipv6.parse::<std::net::Ipv6Addr>().is_ok());
     single.iter().map(|(name, d)| (name.clone(), d[0].ip.clone())).chain(six.map(|(name, d)| (name.clone(), d[0].ipv6.clone()))).collect()
 }
+/// Names made of the address, for devices without one of their own. Programs that ask for the
+/// name of an address then need not wait for a DNS server.
+pub fn numbered(rows: &[Device], listed: &[(String, String)]) -> Vec<(String, String)> {
+    let rest = rows.iter().filter(|d| address(&d.ip) && !listed.iter().any(|(_, ip)| *ip == d.ip));
+    rest.map(|d| (format!("{}.{DOMAIN}", d.ip.replace('.', "-")), d.ip.clone())).collect()
+}
 /// The file without our part.
 fn without(text: &str) -> String {
     let mut inside = false;
@@ -130,6 +136,8 @@ mod tests {
         }
         let rows = [device("a", "10.203.0.2"), device("A", "10.203.0.3"), device("b", "10.203.0.4")];
         assert_eq!(list(&rows), [("b".into(), "10.203.0.4".into())]);
+        let more = numbered(&rows, &list(&rows));
+        assert_eq!(more, [("10-203-0-2.haha.internal".into(), "10.203.0.2".into()), ("10-203-0-3.haha.internal".into(), "10.203.0.3".into())]);
         let six = Device { ipv6: "fd73::4".into(), ..device("中国", "10.203.0.4") };
         assert_eq!(list(std::slice::from_ref(&six)), [("中国".into(), "10.203.0.4".into()), ("中国".into(), "fd73::4".into())]);
         assert_eq!(own(&[six], "10.203.0.4"), ["xn--fiqs8s.haha.internal", "xn--fiqs8s", "10.203.0.4", "fd73::4"]);

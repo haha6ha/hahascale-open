@@ -690,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "hahascale"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "hahascale-core",
  "hahascale-links",
@@ -746,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "hahascale-serve"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "hahascale-links",
  "hahascale-runtime",

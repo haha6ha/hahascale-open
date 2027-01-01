@@ -3,7 +3,7 @@
 #define CLASSIC_REVISION 1
 #define CLASSIC_STRING_INNER(x) #x
 #define CLASSIC_STRING(x) CLASSIC_STRING_INNER(x)
-#define CLASSIC_VERSION "2.3.0"
+#define CLASSIC_VERSION "2.4.0"
 #define CLASSIC_FULL_VERSION CLASSIC_VERSION "-r" CLASSIC_STRING(CLASSIC_REVISION)
 enum { REVIEW_IDLE, REVIEW_BUSY, REVIEW_FAILED, REVIEW_ABSENT, REVIEW_CURRENT, REVIEW_NEW };
 typedef struct { int state, github, version[4], size; char filename[100], digest[65]; } ClassicRelease;

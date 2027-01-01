@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="link.haha.p2p" android:versionCode="2300" android:versionName="2.3.0">
+    package="link.haha.p2p" android:versionCode="2400" android:versionName="2.4.0">
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="35"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>

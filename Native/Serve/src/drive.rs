@@ -289,7 +289,13 @@ impl Folder {
         let target = target.split_once("://").map_or(target, |(_, rest)| rest.find('/').map_or("/", |at| &rest[at..]));
         let to = self.place(target)?;
         fs::metadata(from).map_err(|e| trouble(&e))?;
-        if to.starts_with(from) || from.starts_with(&to) {
+        let (old, new) = (own_name(from), own_name(&to));
+        if old == new && away && from != to {
+            // Only other letters of the same name, so there is nothing to replace.
+            fs::rename(from, &to).map_err(|e| trouble(&e))?;
+            return sent(answer(link, "201 Created", &[], b""));
+        }
+        if new.starts_with(&old) || old.starts_with(&new) {
             return Err("403 Forbidden".into());
         }
         let taken = to.exists();
@@ -309,6 +315,16 @@ impl Folder {
         }
         sent(if taken { begin(link, "204 No Content", &[], 0) } else { answer(link, "201 Created", &[], b"") })
     }
+}
+/// The same for every way to write a path from [`Folder::place`]. Windows ignores the case of a name and knows short ones.
+fn own_name(path: &Path) -> PathBuf {
+    if !cfg!(windows) {
+        return path.into();
+    }
+    // A link is not the same as its target.
+    let link = path.symlink_metadata().is_ok_and(|m| m.is_symlink());
+    fs::canonicalize(path).ok().filter(|_| !link)
+        .unwrap_or_else(|| path.with_file_name(path.file_name().unwrap_or_default().to_string_lossy().to_lowercase()))
 }
 fn copy(from: &Path, to: &Path, deep: bool) -> io::Result<()> {
     let meta = from.symlink_metadata()?;
@@ -535,6 +551,54 @@ mod tests {
         assert!(ask(&root, true, "GET /s/ HTTP/1.1\r\n\r\n").ends_with("<p>"));
         assert!(ask(&root, true, "GET /s HTTP/1.1\r\n\r\n").contains("Location: /s/\r\n"));
         fs::remove_dir_all(root).unwrap();
+    }
+    /// Windows takes other letters of a name as the same file.
+    #[cfg(windows)]
+    fn other_case(test: impl FnOnce(&Path, &dyn Fn(&str, &str) -> String)) {
+        let root = std::env::temp_dir().join(format!("haha-{}", http::token().unwrap()));
+        fs::create_dir_all(root.join("Docs/in")).unwrap();
+        fs::write(root.join("Docs/in/a.txt"), "hello").unwrap();
+        test(&root, &|line, more| ask(&root, false, &format!("{line} HTTP/1.1\r\n{more}\r\n"))[9..12].to_string());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(windows)]
+    fn names_in(path: &Path) -> Vec<String> {
+        fs::read_dir(path).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
+    }
+    #[cfg(windows)]
+    #[test]
+    fn other_case_of_a_file() {
+        other_case(|root, code| {
+            let folder = root.join("Docs/in");
+            assert_eq!(code("MOVE /s/docs/in/a.txt", "Destination: /s/Docs/in/A.txt\r\n"), "201");
+            assert_eq!((names_in(&folder), fs::read(folder.join("A.txt")).unwrap()), (vec!["A.txt".into()], b"hello".to_vec()));
+            assert_eq!(code("MOVE /s/Docs/in/A.txt", "Destination: /s/Docs/in/a.TXT\r\nOverwrite: F\r\n"), "201");
+            assert_eq!(code("COPY /s/Docs/in/a.txt", "Destination: /s/Docs/in/A.txt\r\n"), "403");
+            assert_eq!((names_in(&folder), fs::read(folder.join("a.txt")).unwrap()), (vec!["a.TXT".into()], b"hello".to_vec()));
+        });
+    }
+    #[cfg(windows)]
+    #[test]
+    fn other_case_of_a_folder() {
+        other_case(|root, code| {
+            assert_eq!(code("MOVE /s/Docs", "Destination: /s/DOCS\r\n"), "201");
+            assert_eq!((names_in(root), fs::read(root.join("DOCS/in/a.txt")).unwrap()), (vec!["DOCS".into()], b"hello".to_vec()));
+            for (line, to) in [("COPY /s/DOCS", "docs"), ("COPY /s/docs", "DOCS/x"), ("MOVE /s/docs", "DOCS/x"), ("MOVE /s/docs", "Docs/new"), ("MOVE /s/DOCS/in", "docs"), ("MOVE /s/docs/IN/a.txt", "Docs/iN")] {
+                assert_eq!(code(line, &format!("Destination: /s/{to}\r\n")), "403", "{line} {to}");
+            }
+            assert_eq!((names_in(root), names_in(&root.join("DOCS")), fs::read(root.join("DOCS/in/a.txt")).unwrap()), (vec!["DOCS".into()], vec!["in".into()], b"hello".to_vec()));
+        });
+    }
+    #[cfg(windows)]
+    #[test]
+    fn other_case_of_a_link() {
+        other_case(|root, code| {
+            let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J", "link", "Docs"]).current_dir(root).output().unwrap();
+            assert!(made.status.success());
+            assert_eq!(code("MOVE /s/link", "Destination: /s/LINK\r\n"), "201");
+            assert!(names_in(root).contains(&"LINK".into()) && root.join("LINK").symlink_metadata().unwrap().is_symlink());
+            assert_eq!(fs::read(root.join("LINK/in/a.txt")).unwrap(), b"hello");
+        });
     }
     #[test]
     fn ranges() {

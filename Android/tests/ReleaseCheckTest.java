@@ -48,9 +48,9 @@ public final class ReleaseCheckTest {
         check(CURRENT.equals(args[0]));
         check(validVersion(CURRENT)&&validVersion("1.2.10")&&!validVersion("1208"));
         check(manifest(GITHUB).equals("https://github.com/haha6ha/hahascale-open/releases/latest/download/releases.json"));
-        check(download(SITE,"2.3.0").equals("https://haha2.cc.cd/downloads/hahascale-Android-2.3.0-release.apk"));
-        check(download(GITHUB,"2.3.0").equals("https://github.com/haha6ha/hahascale-open/releases/download/v2.3.0/hahascale-Android-2.3.0-release.apk"));
-        fails(()->download(SITE,"../2.3.0"));
+        check(download(SITE,"2.4.0").equals("https://haha2.cc.cd/downloads/hahascale-Android-2.4.0-release.apk"));
+        check(download(GITHUB,"2.4.0").equals("https://github.com/haha6ha/hahascale-open/releases/download/v2.4.0/hahascale-Android-2.4.0-release.apk"));
+        fails(()->download(SITE,"../2.4.0"));
         for(String good:Arrays.asList("https://github.com/a","https://objects.githubusercontent.com/a?b=c"))check(follows(new URL(good)));
         for(String bad:Arrays.asList("http://github.com/a","https://github.com.evil.test/a","https://github.com@evil.test/a","https://x@github.com/",
             "https://github.com:8443/a","https://evilgithubusercontent.com/","https://haha2.cc.cd/"))check(!follows(new URL(bad)));
