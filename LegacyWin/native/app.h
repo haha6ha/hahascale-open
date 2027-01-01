@@ -3,6 +3,7 @@
 #include <windows.h>
 #include "cJSON.h"
 #include "view.h"
+#include "release.h"
 /* The state of the application and its pages, all on the window's thread.
  * Same pages as Windows/client/src, without any animation. */
 #define SITE "https://haha2.cc.cd"
@@ -47,7 +48,7 @@ typedef struct {
     /* settings */
     Language language;
     Theme theme;
-    int reconnect,delay,updateCheck,autostart;
+    int reconnect,delay,updateCheck,autoUpdate,updateGithub,autostart,shields;
     /* connection */
     int session,working,changing,loading,paused,closing,background,autoAttempt,notified,signingIn;
     int persistent,wantsConnection,admin,signedFirst;
@@ -87,8 +88,8 @@ typedef struct {
     struct Pair *pair;
     const char *transferFrom;
     /* updates */
-    int release,checking,askedRelease;
-    int version[3];
+    int release,checking,askedRelease,updating; /* updating: percent + 1 */
+    ClassicRelease found;
     char words[2][600];
     ULONGLONG checked;
     int pollEvery,demo;
@@ -122,6 +123,8 @@ void show(const char *name,Node *(*build)(void));
 void sheet(const char *name,const char *title,void (*back)(const char*,int),void (*refresh)(const char*,int),Node *(*build)(void));
 void say(const char *note); /* ending in "…" stays until replaced */
 void approve(const char *text,Act yes);
+void ask_either(const char *text,Act yes,Act no);
+const char *asking(void); /* the question, or NULL */
 void unask(int yes);
 void popup_off(void);
 void drop_menu(Menu menu);
@@ -135,6 +138,8 @@ int is_editing(const char *key);
 void copy_text(const char *text);
 void open_web(const char *route);
 void check_release(int manual);
+DO(install_update);
+DO(later_release);
 Node *page_view(void);
 
 /* called by the window */
@@ -176,6 +181,7 @@ void win_show(void);
 void win_destroy(void);
 int win_copy(const char *text);
 int win_browse(const char *url);
+int win_run_setup(const WCHAR *path); /* it closes this program and starts the new one */
 int win_can_elevate(void);
 int win_elevate(void); /* a new copy as administrator, which waits for this one to end */
 /* save: the proposed name or NULL. The answer arrives later, NULL when cancelled. */
@@ -256,6 +262,9 @@ void save_language(Language v);
 int save_theme(Theme v);
 int save_reconnect(void);
 int save_update_check(int on);
+int save_auto_update(int on);
+int save_shields(int on);
+int save_update_source(int github);
 int save_ping_count(int n);
 int set_autostart(int on);
 void load_settings(void);

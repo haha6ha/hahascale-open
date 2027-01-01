@@ -51,6 +51,26 @@ def prepare(fetch):
             tar.extractall(CACHE, filter="data")
 
 
+def check(tools, exe, cpu, minor, work):
+    imports = subprocess.check_output([tools / "llvm-readobj.exe", "--coff-imports", "--file-headers", exe], text=True)
+    dlls = re.findall(r"Name: ([\w.-]+\.dll)", imports, re.I)
+    banned = ("FlsAlloc", "FlsSetValue", "InitializeCriticalSectionEx", "GetTickCount64", "WSAPoll",
+              "GetThreadId", "K32EnumProcessModules", "InitOnceExecuteOnce", "GetSystemTimePreciseAsFileTime",
+              "GetFinalPathNameByHandle", "CompareStringEx", "LCMapStringEx", "SRWLock", "BCrypt", "InetPton",
+              "_vsnprintf_s", "_snprintf_s", "_vsnwprintf_s", "_snwprintf_s")
+    if (not dlls or any(s in imports for s in banned) or "MajorSubsystemVersion: 5" not in imports
+            or ("MinorSubsystemVersion: " + minor) not in imports
+            or set(s.lower() for s in dlls) - set("kernel32.dll user32.dll imm32.dll gdi32.dll comctl32.dll shell32.dll "
+                                                 "advapi32.dll crypt32.dll comdlg32.dll gdiplus.dll ws2_32.dll iphlpapi.dll msvcrt.dll".split())):
+        (work / "imports.txt").write_text(imports)
+        raise RuntimeError("Check runtime dependencies: " + str(dlls))
+    print(cpu, dlls, sha256(exe.read_bytes()).hexdigest())
+    if cpu == "x86":
+        code = subprocess.check_output([tools / "llvm-objdump.exe", "-d", exe], text=True)
+        if re.search(r"\b[xyz]mm[0-9]+", code):
+            raise RuntimeError("Unexpected SIMD dependency in XP x86 client")
+
+
 def build(cpu, deps, integration):
     work = CACHE / ("build-" + cpu)
     work.mkdir(exist_ok=True)
@@ -84,14 +104,13 @@ def build(cpu, deps, integration):
     if deps:
         return
     application = [HERE / n for n in ("classic.c", "wire.c", "game.c", "direct.c", "preferences.c", "store.c", "secure.c", "wg.c", "transfer.c", "release.c", "password.c",
-                                      "network.c", "packets.c", "exit_client.c", "exit_host.c")]
+                                      "network.c", "packets.c", "exit_client.c", "exit_host.c", "sign.c", "lock.c", "lan.c", "hosts.c", "nets.c", "provider_tcp.c")]
     application.append(HERE / ("tests/card_mock.c" if integration else "tap.c"))
     if not integration:
         application.append(HERE / "provider.c")
-        application.append(HERE / "provider_tcp.c")
     else:
         application.append(HERE / "tests/provider_mock.c")
-    window = [HERE / n for n in ("gfx.c", "view.c", "app.c", "home.c", "pages.c", "prefs.c", "peer.c", "settings.c", "session.c", "window.c")]
+    window = [HERE / n for n in ("gfx.c", "view.c", "app.c", "home.c", "pages.c", "prefs.c", "peer.c", "settings.c", "session.c", "remote.c", "offer.c", "serve.c", "web.c", "folder.c", "pipe.c", "console.c", "window.c")]
     resource = work / ("test.rc" if integration else "classic.rc")
     cert = (work / "test-ca.pem" if integration else CACHE / "cacert.pem")
     resource.write_text('1 24 "' + (HERE / "classic.manifest").as_posix() +
@@ -101,36 +120,29 @@ def build(cpu, deps, integration):
     subprocess.run([tools / (triplet + "-w64-mingw32-windres.exe"), "-i", resource, "-o", res, "-O", "coff"],
                    cwd=work, check=True)
     exe = work / ("test-peer.exe" if integration else "hahascale-classic.exe")
-    def link(sources, options, out):
+    # The command has no use for the font.
+    small = work / (resource.stem + "-cli.rc")
+    small.write_text("\n".join(s for s in resource.read_text(encoding="utf8").split("\n") if not s.startswith("11 ")), encoding="utf8")
+    small_res = small.with_suffix(".res.o")
+    subprocess.run([tools / (triplet + "-w64-mingw32-windres.exe"), "-i", small, "-o", small_res, "-O", "coff"], cwd=work, check=True)
+    def link(sources, options, out, res=res):
         subprocess.run([*common, *options, "-Wall", "-Wextra", "-Werror", *sources, res, archive,
                         "-lws2_32", "-luser32", "-limm32", "-lgdi32", "-ladvapi32", "-lshell32", "-lcomctl32", "-lcrypt32", "-lcomdlg32", "-liphlpapi", "-lgdiplus",
                         "-Wl,--gc-sections,--no-insert-timestamp,--nxcompat,--dynamicbase,--major-os-version,5,--minor-os-version," + minor +
                         ",--major-subsystem-version,5,--minor-subsystem-version," + minor, "-s", "-o", out],
                        cwd=work, check=True)
+    command = [*application, HERE / "pipe.c", HERE / "offer.c", HERE / "cli.c"]
     if integration:
         link([*application, HERE / "test_peer.c"], ["-DCLASSIC_LOOPBACK_TEST"], exe)
         link([*application, *window, HERE / "tests/window_drive.c"],
              ["-DCLASSIC_LOOPBACK_TEST", "-municode", "-mwindows"], work / "test-window.exe")
+        link(command, ["-DCLASSIC_LOOPBACK_TEST", "-municode"], work / "test-cli.exe", small_res)
     else:
         link([*application, *window], ["-municode", "-mwindows"], exe)
-    imports = subprocess.check_output([tools / "llvm-readobj.exe", "--coff-imports", "--file-headers", exe], text=True)
-    dlls = re.findall(r"Name: ([\w.-]+\.dll)", imports, re.I)
-    banned = ("FlsAlloc", "FlsSetValue", "InitializeCriticalSectionEx", "GetTickCount64", "WSAPoll",
-              "GetThreadId", "K32EnumProcessModules", "InitOnceExecuteOnce", "GetSystemTimePreciseAsFileTime",
-              "GetFinalPathNameByHandle", "CompareStringEx", "LCMapStringEx", "SRWLock", "BCrypt", "InetPton",
-              "_vsnprintf_s", "_snprintf_s", "_vsnwprintf_s", "_snwprintf_s")
-    if (not dlls or any(s in imports for s in banned) or "MajorSubsystemVersion: 5" not in imports
-            or ("MinorSubsystemVersion: " + minor) not in imports
-            or set(s.lower() for s in dlls) - set("kernel32.dll user32.dll imm32.dll gdi32.dll comctl32.dll shell32.dll "
-                                                 "advapi32.dll crypt32.dll comdlg32.dll gdiplus.dll ws2_32.dll iphlpapi.dll msvcrt.dll".split())):
-        (work / "imports.txt").write_text(imports)
-        raise RuntimeError("Check runtime dependencies: " + str(dlls))
-    print(cpu, dlls, sha256(exe.read_bytes()).hexdigest())
+        link(command, ["-municode"], work / "hahascale-cli.exe", small_res)
+    for made in [exe] if integration else [exe, work / "hahascale-cli.exe"]:
+        check(tools, made, cpu, minor, work)
     if not integration:
-        if cpu == "x86":
-            code = subprocess.check_output([tools / "llvm-objdump.exe", "-d", exe], text=True)
-            if re.search(r"\b[xyz]mm[0-9]+", code):
-                raise RuntimeError("Unexpected SIMD dependency in XP x86 client")
         subprocess.run([exe, "--self-test"], check=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
 
 

@@ -51,6 +51,7 @@ int tap_exit(int enabled,unsigned long address){
     route=enabled;
     return 1;
 }
+int tap_nets(const unsigned long *nets,const unsigned long *masks,int count){(void)nets;(void)masks;return open || !count;}
 int tap_check(void){return open;}
 int tap_error(void){return TAP_OK;}
 int tap_selftest(void){return 1;}

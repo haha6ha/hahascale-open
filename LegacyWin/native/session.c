@@ -9,8 +9,10 @@
 #include "app.h"
 #include "classic.h"
 #include "core.h"
+#include "console.h"
 #include "exit_client.h"
 #include "peer.h"
+#include "remote.h"
 #include "store.h"
 #include "tap.h"
 #include "wire.h"
@@ -172,7 +174,7 @@ static void read_came(Call *c) {
     if (c->sid!=A.sid || A.closing) return;
     if (c->r.status==401 && wire_expired()) { session_over(); return; }
     if (c->visit!=A.visit) return;
-    if (c->r.ok) p->display(c->r.data);
+    if (c->r.ok) { cJSON *data=c->r.data; c->r.data=NULL; p->display(data); } /* the page owns it now */
     else {
         if (p->failed) p->failed();
         say(L("暂时无法读取账号数据，请刷新重试。","Could not load account data. Refresh to retry."));
@@ -504,6 +506,7 @@ static void suspend_exit(int recover) {
     awaiting=has_choice();
     A.exit=awaiting?EXIT_RECOVER:EXIT_NONE;
     refused=0; restored=0; search=0;
+    remote_fresh();
     A.stale=1; A.dirty=1;
 }
 
@@ -696,15 +699,18 @@ static void ask_adapter(int keep) {
             ACT(adapter_on,NULL,keep));
 }
 static void adapter_gone(int ok UNUSED) { A.adapter=net.adapter; A.full=net.routed; exit_state(); }
+static void adapter_off(void) {
+    if (!providing()) { clear_always(); reset_choice(); A.exit=EXIT_NONE; }
+    A.adapter=0; /* so that its end is no surprise */
+    command(CARD_STOP,NULL,adapter_gone);
+}
 DO(toggle_adapter) {
     if (A.working || A.changing || !A.session || A.paused || phase!=ON || A.exit==EXIT_PENDING) return;
     say("");
     if (!A.adapter) { ask_adapter(0); return; }
     if (A.full) { say(L("请先将出口节点改为「无」。","Select None to stop using the exit first.")); return; }
     if (A.alwaysAdapter && !remember_adapter(0)) return;
-    if (!providing()) { clear_always(); reset_choice(); A.exit=EXIT_NONE; }
-    A.adapter=0; /* so that its end is no surprise */
-    command(CARD_STOP,NULL,adapter_gone);
+    adapter_off();
 }
 DO(toggle_always_adapter) {
     if (A.working || A.changing || A.closing || A.paused || !binding[0]) return;
@@ -804,7 +810,7 @@ static void sync_adapter(void) {
     say(L("虚拟网卡已停止。","Adapter stopped."));
     update_tray();
 }
-static struct { int on,slot; unsigned id; Ping last; } test;
+static struct { int on,slot,shared; unsigned id; Ping last; Device share; } test;
 static void sync_ping(void) {
     if (!test.on || net.pingPeer!=test.slot) return;
     const ClassicDevice *d=peer_at(test.slot);
@@ -814,7 +820,7 @@ static void sync_ping(void) {
         p.min=net.pingMin; p.max=net.pingMax;
     }
     if (net.pingMs>=0) p.last=net.pingMs;
-    if (d) p.direct=A.ping.shared?(shared_probe(&A.ping.share)==1):d->sent;
+    if (d) p.direct=test.shared?(shared_probe(&test.share)==1):d->sent;
     if (!memcmp(&p,&test.last,sizeof(p))) return;
     if (p.count==test.last.count && !p.end && test.last.count) return;
     test.last=p;
@@ -846,7 +852,10 @@ static void sync_offers(void) {
         A.searching=0; A.dirty=1;
     }
 }
+static char open_reason[300];
 static void tunnel_ended(void) {
+    if (net.error==HS_ERROR_LOCK)
+        lstrcpynA(open_reason,L("无法读取设备锁，未连接。","Could not read the lock, so nothing was connected."),sizeof(open_reason));
     memset(&net,0,sizeof(net));
     phase=IDLE;
     test.on=0;
@@ -895,6 +904,7 @@ static void watch(void) {
     sync_offers();
     sync_direct();
     sync_ping();
+    remote_tick();
 }
 static void stop_tunnel(void (*then)(void)) {
     opened=NULL;
@@ -933,13 +943,16 @@ void core_trust(const char *ip) {
     const ClassicDevice *d=phase==ON?peer_at(slot_of(ip)):NULL;
     if (d) classic_network(TRUST_DEVICE,d);
 }
-void core_ping(const char *ip,int shared,int count,unsigned id) {
+void core_ping(const char *ip,const Device *share,int count,unsigned id) {
+    Ping none={0,0,0,0,0,-1,1,-1};
     int slot=slot_of(ip);
-    int how=!shared?PING_OWN:shared_probe(&A.ping.share)==1?PING_DIRECT:PING_EXIT;
+    int how=!share?PING_OWN:shared_probe(share)==1?PING_DIRECT:PING_EXIT;
+    /* The page and the command line do not end each other's test. */
+    if (test.on && (test.id^id)&CONSOLE_PING) { ping_update(id,none); return; }
     memset(&test,0,sizeof(test));
     test.id=id; test.slot=slot; test.last.last=-9;
+    if (share) { test.shared=1; test.share=*share; test.share.meta=NULL; }
     if (phase==ON && classic_probe(slot,count,how)) { test.on=1; return; }
-    Ping none={0,0,0,0,0,-1,1,-1};
     ping_update(id,none);
 }
 void core_stop_ping(void) { classic_stop_ping(); }
@@ -1063,6 +1076,7 @@ static void devices_came(Call *c) {
         say(L("系统安全存储不可用，本次登录仅在程序运行时有效。","Secure storage unavailable. Sign-in lasts until you quit."));
     A.signedFirst=0;
     check_ping();
+    if (!A.stale) remote_sync();
 }
 static void load_devices(void) {
     if (A.paused || A.working || A.closing || A.loading || !A.session || !has_login()) return;
@@ -1097,6 +1111,7 @@ static void refresh_routes(void) {
 static void poll(void) {
     after(AT_POLL,A.pollEvery*1000,poll);
     load_devices();
+    check_release(0);
 }
 void update_polling(void) {
     if (!A.pollEvery) return;
@@ -1116,17 +1131,16 @@ static void stop_polling(void) { A.pollEvery=0; cancel(AT_POLL); cancel(AT_ROUTE
 
 /* ---- the connection ---- */
 
-static char open_reason[300];
 static int unchecked; /* a restored sign-in the server has not confirmed */
 static HANDLE browser_cancel;
 static void new_session(void) { A.session=1; A.sid++; A.working=1; A.dirty=1; }
 
 static void left_done(Call *c) { if (c->account==wire_account(NULL)) wire_forget(); }
 static char leave_note[600];
-static int leave_keep;
+static int leave_keep,leave_aside; /* aside: another sign-in takes its place */
 static void gone(void) {
     unsigned account=wire_account(NULL);
-    if (!leave_keep) { store_write(SAVED_LOGIN,NULL,NULL,0); A.directShare=SHARE_OFF; }
+    if (!leave_keep || leave_aside) { store_write(SAVED_LOGIN,NULL,NULL,0); A.directShare=SHARE_OFF; }
     if (account && !wire_expired() && (!leave_keep || !A.persistent)) start_call(new_call("logout",cJSON_CreateObject(),left_done),account);
     else if (!A.closing) wire_forget();
     A.working=0; A.frozen=0;
@@ -1138,7 +1152,7 @@ static void gone(void) {
 }
 static void leave(const char *note,int keep) {
     lstrcpynA(leave_note,note,sizeof(leave_note));
-    leave_keep=keep;
+    leave_keep=keep; leave_aside=0;
     cancel(AT_RETRY);
     if (!keep) clear_always();
     A.alwaysExit=0; load_exit=0;
@@ -1259,6 +1273,10 @@ static void connected(int ok) {
 }
 static void open_tunnel(void) {
     int mode=direct_saved()?HS_DIRECT_ALWAYS:A.directShare==SHARE_ONCE?HS_DIRECT_ONCE:HS_DIRECT_OFF;
+    WireLogin user;
+    wire_account(&user);
+    remote_attach(user.account);
+    SecureZeroMemory(&user,sizeof(user));
     if (!classic_connect(mode)) { connected(0); return; }
     phase=OPENING;
     opened=connected;
@@ -1336,6 +1354,57 @@ DO(stop_retry) {
     if (ok) go_home(NULL,0);
     else leave(L("请重新登录。","Please sign in again."),0);
 }
+
+/* ---- for remote.c and the command ---- */
+
+const ClassicSnapshot *core_net(void) { return &net; }
+const char *core_binding(void) { return binding; }
+const char *core_phase(void) { return phase==ON?"on":phase==OPENING?"connecting":"off"; }
+int core_slot(const char *ip) { return slot_of(ip); }
+int core_settled(void) { return !A.changing && !A.working && A.exit!=EXIT_PENDING; }
+int core_sharing(void) { return providing() || (A.exit==EXIT_PENDING && order.action==HOST_START); }
+int core_chosen(char ip[16]) {
+    ip[0]=0;
+    if (chosen.slot) ip_of(ip,chosen.slot);
+    return chosen.slot;
+}
+int core_keep(const char *ip) {
+    ExitSelection to={0};
+    const Device *own=own_device(ip);
+    const ClassicDevice *d;
+    to.slot=slot_of(ip);
+    if (phase!=ON || !to.slot || !strcmp(ip,A.myIp) || !may_use_exit(to.slot)) return 0;
+    if (own) lstrcpynA(to.id,own->id,sizeof(to.id));
+    else {
+        d=peer_at(to.slot);
+        if (!d || !d->shared || !d->share[0]) return 0;
+        to.shared=1; to.version=d->version; to.until=d->until;
+        memcpy(to.id,d->id,sizeof(to.id)); memcpy(to.share,d->share,sizeof(to.share));
+    }
+    reset_choice();
+    chosen=to;
+    A.exitPeer=to.slot;
+    name_exit();
+    A.alwaysExit=1;
+    save_always();
+    wait_for_exit();
+    return 1;
+}
+int core_adapter(int on,int keep) {
+    if (A.working || A.changing || phase!=ON || A.exit==EXIT_PENDING || !!on==A.adapter) return 0;
+    if (on) adapter_on(NULL,keep);
+    else {
+        if (A.alwaysAdapter && !remember_adapter(0)) return 0;
+        adapter_off();
+    }
+    return 1;
+}
+int core_connect(int on) {
+    if (!A.session || A.working || A.changing || A.closing || A.autoAttempt || !!on!=A.paused) return 0;
+    change_connection(0);
+    return 1;
+}
+DO(core_sign_out) { sign_out_now(NULL,0); }
 
 /* ---- signing in ---- */
 
@@ -1445,7 +1514,7 @@ void core_cancel_login(void) { if (browser_cancel) SetEvent(browser_cancel); }
 
 /* ---- start and end ---- */
 
-void core_start(void) {
+static void restore_login(void) {
     WireLogin login;
     int wants=0;
     if (!load_login(&login,&wants)) return;
@@ -1467,6 +1536,84 @@ void core_start(void) {
     update_tray();
     resume(L("暂时无法连接。","Unable to connect."));
 }
+void core_start(void) {
+    store_clean_update();
+    restore_login();
+}
+
+/* ---- other accounts of this user, for the command ---- */
+
+static void kept_name(WCHAR name[40],const char *account) { wsprintfW(name,L"vpn\\%S.login",account); }
+static int kept_login(const char *account,WireLogin *login) {
+    WCHAR name[40];
+    unsigned char raw[512];
+    int connect;
+    memset(login,0,sizeof(*login));
+    kept_name(name,account);
+    int n=store_read(name,login_purpose(0),(char*)raw,sizeof(raw));
+    int ok=n>0 && decode_login(raw,n,0,login,&connect) && !strcmp(login->account,account);
+    SecureZeroMemory(raw,sizeof(raw));
+    return ok;
+}
+static int keep_login(const WCHAR *name,const WireLogin *login,int connect) {
+    unsigned char raw[512];
+    int n=encode_login(login,connect,raw);
+    int ok=store_write(name,login_purpose(0),(char*)raw,n);
+    SecureZeroMemory(raw,sizeof(raw));
+    return ok;
+}
+int core_put_aside(char account[25]) {
+    WireLogin login;
+    WCHAR name[40];
+    account[0]=0;
+    if (!A.session) return 1;
+    int ok=wire_account(&login) && !wire_expired() && login.until>wall();
+    if (ok) {
+        kept_name(name,login.account);
+        ok=keep_login(name,&login,1);
+        strcpy(account,login.account);
+    }
+    SecureZeroMemory(&login,sizeof(login));
+    if (ok) { leave("",1); leave_aside=1; }
+    return ok;
+}
+int core_resume(const char *account) {
+    WireLogin login;
+    WCHAR name[40];
+    if (A.session || A.working || !kept_login(account,&login)) return 0;
+    int ok=keep_login(SAVED_LOGIN,&login,1);
+    SecureZeroMemory(&login,sizeof(login));
+    if (!ok) return 0;
+    kept_name(name,account);
+    store_write(name,NULL,NULL,0);
+    restore_login();
+    return 1;
+}
+cJSON *core_accounts(void) {
+    cJSON *list=cJSON_CreateArray();
+    char kept[64][25];
+    WireLogin login;
+    unsigned now=A.session?wire_account(&login):0;
+    for (int i=now?-1:0,n=store_logins(kept,64);i<n;i++) {
+        WireLogin other;
+        if (i>=0 && ((now && !strcmp(kept[i],login.account)) || !kept_login(kept[i],&other))) continue;
+        cJSON *row=cJSON_CreateObject();
+        cJSON_AddStringToObject(row,"id",i<0?login.account:other.account);
+        cJSON_AddStringToObject(row,"name",i<0?login.username:other.username);
+        cJSON_AddBoolToObject(row,"current",i<0);
+        cJSON_AddItemToArray(list,row);
+        if (i>=0) SecureZeroMemory(&other,sizeof(other));
+    }
+    SecureZeroMemory(&login,sizeof(login));
+    return list;
+}
+int core_drop_account(const char *account,WireLogin *login) {
+    WCHAR name[40];
+    int ok=kept_login(account,login);
+    kept_name(name,account);
+    store_write(name,NULL,NULL,0);
+    return ok;
+}
 void core_stop(void) {
     if (browser_cancel) SetEvent(browser_cancel);
     if (phase!=IDLE) classic_shutdown();
@@ -1475,29 +1622,44 @@ void core_stop(void) {
 
 /* ---- updates ---- */
 
-typedef struct { int asked,state,version[3]; char words[2][600]; } News;
+typedef struct { ClassicRelease r; char words[2][600]; } News;
+/* Only an installed program is replaced without being asked. */
+static int auto_update(void) {
+    WCHAR path[MAX_PATH+16];
+    DWORD n=GetModuleFileNameW(NULL,path,MAX_PATH);
+    if (!A.autoUpdate || !n || n>=MAX_PATH) return 0;
+    lstrcpyW(wcsrchr(path,'\\')+1,L"Uninstall.exe");
+    return GetFileAttributesW(path)!=INVALID_FILE_ATTRIBUTES;
+}
 static void news_came(void *p) {
     News *n=p;
+    int known=n->r.state==REVIEW_NEW || n->r.state==REVIEW_CURRENT;
     A.checking=0; A.dirty=1;
-    if (n->state!=REVIEW_FAILED) {
-        A.checked=GetTickCount();
-        A.release=n->state==REVIEW_NEW;
-        memcpy(A.version,n->version,sizeof(A.version));
+    if (n->r.github!=A.updateGithub) {
+        /* Chosen anew in the meantime. */
+        int asked=A.askedRelease;
+        A.askedRelease=0; A.checked=0;
+        free(n);
+        check_release(asked);
+        return;
+    }
+    if (known) {
+        A.release=n->r.state==REVIEW_NEW;
+        A.found=n->r;
         memcpy(A.words,n->words,sizeof(A.words));
     }
-    if (A.askedRelease && page_is("account"))
-        say(n->state==REVIEW_FAILED?L("暂时无法检查更新，请稍后重试。","Couldn't check for updates. Try again later."):
+    int asked=A.askedRelease && page_is("account");
+    if (asked)
+        say(!known?L("暂时无法检查更新，请稍后重试。","Couldn't check for updates. Try again later."):
             A.release?"":L("已是最新版本。","You're up to date."));
     A.askedRelease=0;
     free(n);
+    if (known && !asked && auto_update()) install_update(NULL,0);
 }
 static unsigned __stdcall news_thread(void *p) {
     News *n=p;
-    ClassicRelease r;
-    release_fetch(&r);
-    n->state=r.state;
-    if (r.state==REVIEW_NEW) {
-        for (const char *s=r.filename;*s;s++) if (*s=='-' && sscanf(s,"-%d.%d.%d",n->version,n->version+1,n->version+2)==3) break;
+    release_fetch(&n->r,n->r.github);
+    if (n->r.state==REVIEW_NEW) {
         cJSON *doc=wire_public("/api/release-notice");
         cJSON *own=FIELD(doc,"windows");
         const char *zh=jstr(own,"zh"),*en=jstr(own,"en");
@@ -1510,14 +1672,62 @@ static unsigned __stdcall news_thread(void *p) {
     return 0;
 }
 void check_release(int manual) {
-    if (A.closing || A.demo || (!manual && (!A.background || !win_visible()))) return;
+    int alone=auto_update();
+    if (A.closing || A.demo || A.updating || (!manual && (!A.background || (!alone && !win_visible())))) return;
     int recent=A.checked && GetTickCount()-(DWORD)A.checked<6*3600*1000;
-    if (!manual && (recent || !A.updateCheck)) return;
+    if (!manual && (recent || (!alone && !A.updateCheck))) return;
     if (manual) { A.askedRelease=1; say(L("正在检查更新…","Checking for updates…")); }
     if (A.checking) return;
+    A.checked=max(GetTickCount(),1);
     News *n=calloc(1,sizeof(*n));
     if (!n) abort();
     A.checking=1;
-    n->state=REVIEW_FAILED;
+    n->r.state=REVIEW_FAILED;
+    n->r.github=A.updateGithub;
     if (!spawn(news_thread,n)) win_post(news_came,n);
+}
+DO(later_release) { A.release=0; A.checked=GetTickCount(); A.dirty=1; }
+
+/* Downloads the version of the notice and hands over to its installer. */
+enum { SETUP_RUNS, SETUP_MISSING, SETUP_DAMAGED, SETUP_UNSAVED, SETUP_STUCK };
+static int packageSize,packagePercent; /* of the one download */
+static void percent_came(void *p) { if (A.updating) { A.updating=(int)(INT_PTR)p+1; A.dirty=1; } }
+static void got_bytes(int n) {
+    int now=(int)(n*100LL/packageSize);
+    if (now!=packagePercent) win_post(percent_came,(void*)(INT_PTR)(packagePercent=now));
+}
+static void setup_came(void *p) {
+    static const char *const notes[][2]={
+        {"安装程序正在更新 hahascale。","The installer is updating hahascale."},
+        {"下载失败，请检查网络后重试。","Download failed. Check your connection and try again."},
+        {"文件校验失败，没有更新。","Checksum mismatch. Nothing was updated."},
+        {"无法保存安装包。","Could not save the package."},
+        {"无法打开安装程序。","Could not start the installer."}};
+    A.updating=0;
+    later_release(NULL,0);
+    say(notes[(INT_PTR)p][english]);
+}
+static unsigned __stdcall setup_thread(void *p) {
+    ClassicRelease *r=p;
+    WCHAR path[MAX_PATH];
+    int damaged;
+    INT_PTR result;
+    char *data=release_download(r,got_bytes,&damaged);
+    if (!data) result=damaged?SETUP_DAMAGED:SETUP_MISSING;
+    else if (!store_update(r->filename,data,r->size,path)) result=SETUP_UNSAVED;
+    else result=win_run_setup(path)?SETUP_RUNS:SETUP_STUCK;
+    free(data);
+    free(r);
+    win_post(setup_came,(void*)result);
+    InterlockedDecrement(&running);
+    return 0;
+}
+DO(install_update) {
+    if (!A.release || A.updating || A.demo) return;
+    ClassicRelease *r=malloc(sizeof(*r));
+    if (!r) abort();
+    *r=A.found;
+    packageSize=r->size; packagePercent=0;
+    A.updating=1; A.dirty=1;
+    if (!spawn(setup_thread,r)) { free(r); setup_came((void*)SETUP_MISSING); }
 }

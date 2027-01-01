@@ -19,6 +19,10 @@ int secure_learned(Secure *s,unsigned char id[12],unsigned char key[32]);
 void secure_control(Secure *s,const unsigned char *p,int n,uint64_t now);
 int secure_ready(const Secure *s,int slot);
 int secure_refused(const Secure *s,int slot);
+/* Only devices that the lock of the account signed, each id(12) then key(32).
+ * count -1: there is no lock. 0 when it could not be kept: then nobody passes. */
+int secure_lock(Secure *s,const unsigned char *devices,int count,uint64_t now);
+int secure_unsigned(const Secure *s,int slot);
 void secure_trust(Secure *s,int slot,uint64_t now);
 int secure_code(const Secure *s,int slot,char out[SECURE_CODE_MAX]);
 int secure_data(const unsigned char *frame);

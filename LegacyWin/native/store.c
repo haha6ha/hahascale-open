@@ -36,9 +36,10 @@ static int locate(WCHAR path[MAX_PATH],const WCHAR *name,int create) {
     if (wcslen(path)+wcslen(name)+60>MAX_PATH) return 0; /* room for a temporary name */
     wcscat(path,L"\\P2PLink");
     if (create) CreateDirectoryW(path,NULL);
-    if (create && !wcsncmp(name,L"vpn\\",4)) {
+    const WCHAR *folder=wcschr(name,'\\');
+    if (create && folder) {
         size_t n=wcslen(path);
-        wcscat(path,L"\\vpn");
+        wcscat(path,L"\\"); wcsncat(path,name,folder-name);
         CreateDirectoryW(path,NULL);
         path[n]=0;
     }
@@ -168,11 +169,12 @@ int store_keys(const char *account,DeviceKeys *keys) {
 
 int store_read(const WCHAR *name,const char *purpose,char *out,int limit) {
     WCHAR path[MAX_PATH];
-    Byte raw[8192];
-    DWORD n=0;
+    DWORD n=0,size=limit+1024; /* room for the seal */
     if (!locate(path,name,0)) return -1;
-    int found=read_file(path,raw,sizeof(raw),&n),length=-1;
-    if (found==MISSING) return 0;
+    Byte *raw=malloc(size);
+    if (!raw) return -1;
+    int found=read_file(path,raw,size,&n),length=-1;
+    if (found==MISSING) { free(raw); return 0; }
     if (found==FOUND && purpose) {
         DATA_BLOB plain={0};
         if (protection(0,raw,n,purpose,&plain) && plain.cbData && plain.cbData<=(DWORD)limit) {
@@ -181,7 +183,8 @@ int store_read(const WCHAR *name,const char *purpose,char *out,int limit) {
         }
         release(&plain);
     } else if (found==FOUND && n<=(DWORD)limit) memcpy(out,raw,length=(int)n);
-    SecureZeroMemory(raw,sizeof(raw));
+    SecureZeroMemory(raw,size);
+    free(raw);
     return length;
 }
 int store_write(const WCHAR *name,const char *purpose,const char *data,int n) {
@@ -196,6 +199,42 @@ int store_write(const WCHAR *name,const char *purpose,const char *data,int n) {
     int ok=protection(1,(const Byte*)data,n,purpose,&sealed) && replace(path,sealed.pbData,sealed.cbData);
     release(&sealed);
     return ok;
+}
+int store_logins(char (*accounts)[25],int limit) {
+    WCHAR path[MAX_PATH];
+    WIN32_FIND_DATAW f;
+    int n=0;
+    if (!locate(path,L"vpn\\*.login",0)) return 0;
+    HANDLE h=FindFirstFileW(path,&f);
+    if (h==INVALID_HANDLE_VALUE) return 0;
+    do if (n<limit && wcslen(f.cFileName)==30 && WideCharToMultiByte(CP_ACP,0,f.cFileName,24,accounts[n],24,NULL,NULL)==24) {
+        accounts[n][24]=0;
+        n+=account_id(accounts[n]);
+    } while (FindNextFileW(h,&f));
+    FindClose(h);
+    return n;
+}
+/* The installer of an update, one at a time. It cannot remove itself. */
+void store_clean_update(void) {
+    WCHAR path[MAX_PATH];
+    WIN32_FIND_DATAW f;
+    if (!locate(path,L"update",0)) return;
+    DWORD kind=GetFileAttributesW(path);
+    if (kind==INVALID_FILE_ATTRIBUTES || kind&FILE_ATTRIBUTE_REPARSE_POINT || !(kind&FILE_ATTRIBUTE_DIRECTORY)) return;
+    WCHAR *end=path+wcslen(path);
+    wcscpy(end,L"\\*");
+    HANDLE h=FindFirstFileW(path,&f);
+    if (h!=INVALID_HANDLE_VALUE) {
+        do if (end-path+1+wcslen(f.cFileName)<MAX_PATH) { wcscpy(end+1,f.cFileName); DeleteFileW(path); } while (FindNextFileW(h,&f));
+        FindClose(h);
+    }
+    *end=0;
+    RemoveDirectoryW(path);
+}
+int store_update(const char *name,const char *data,int n,WCHAR path[MAX_PATH]) {
+    WCHAR file[120];
+    store_clean_update();
+    return wsprintfW(file,L"update\\%S",name)>0 && locate(path,file,1) && replace(path,(const Byte*)data,n);
 }
 void store_digest(const char *text,WCHAR out[65]) {
     Byte hash[32]={0};

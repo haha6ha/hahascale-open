@@ -20,7 +20,7 @@
 ### 局限
 
 - Android 会执行设备锁，但不能签名。
-- Windows 极致兼容版和 2.2.0 及更早的客户端不执行，仍会与未签名的设备通信。
+- 2.2.0 及更早的客户端（包括 Windows 极致兼容版 2.2.0-r1）不执行，仍会与未签名的设备通信。
 - 新设备信任它第一次看到的记录。
 - 别人分享给你的设备也要由你签名。
 - 它不隐藏设备列表和在线状态，也不能防止服务器停止服务。
@@ -43,7 +43,7 @@ The code is in [Native/Serve/src/lock.rs](../Native/Serve/src/lock.rs).
 ### Limits
 
 - Android enforces the lock but cannot sign.
-- Windows Ultra Compatible and clients up to 2.2.0 do not enforce it and still talk to unsigned devices.
+- Clients up to 2.2.0, including Windows Ultra Compatible 2.2.0-r1, do not enforce it and still talk to unsigned devices.
 - A new device trusts the first record that it sees.
 - Devices that others share with you need your signature too.
 - It does not hide the list of devices or when they are online, and it cannot keep the server from denying service.

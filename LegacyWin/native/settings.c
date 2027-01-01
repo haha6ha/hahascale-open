@@ -32,6 +32,9 @@ int save_reconnect(void) {
     return write_text(L"haha-reconnect.txt",s);
 }
 int save_update_check(int on) { return write_text(L"update-check.txt",on?"1":"0"); }
+int save_auto_update(int on) { return write_text(L"auto-update.txt",on?"1":"0"); }
+int save_shields(int on) { return write_text(L"shields-up.txt",on?"1":"0"); }
+int save_update_source(int github) { return write_text(L"update-source.txt",github?"github":"site"); }
 int save_ping_count(int n) {
     char s[12];
     snprintf(s,sizeof(s),"%d",n);
@@ -96,6 +99,9 @@ void load_settings(void) {
     const char *s=read_text(L"haha-ping-count.txt",raw);
     for (int i=0;i<4 && *s;i++) if (counts[i]==atoi(s)) A.ping.count=counts[i];
     A.updateCheck=strcmp(read_text(L"update-check.txt",raw),"0")!=0;
+    A.autoUpdate=!strcmp(read_text(L"auto-update.txt",raw),"1");
+    A.shields=!strcmp(read_text(L"shields-up.txt",raw),"1");
+    A.updateGithub=!strcmp(read_text(L"update-source.txt",raw),"github");
     A.reconnect=1; A.delay=5;
     if (sscanf(read_text(L"haha-reconnect.txt",raw),"%d %d",&on,&seconds)==2)
         for (int i=0;i<7;i++) if (delays[i]==seconds) { A.delay=seconds; A.reconnect=on==1; }

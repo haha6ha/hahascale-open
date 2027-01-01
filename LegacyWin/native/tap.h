@@ -22,6 +22,11 @@ int tap_write(const unsigned char *packet, int length); /* 1 accepted, 0 dropped
  * direct / proxy sockets before enabling. To block on grant loss keep the
  * routes and discard egress until the user explicitly disables the exit. */
 int tap_exit(int enabled, unsigned long controlIPv4);
+/* Routes to these private networks (network byte order) through the adapter,
+ * and no others. One that this computer reaches by itself is left alone.
+ * 0 when a route could not be set. */
+int tap_nets(const unsigned long *nets, const unsigned long *masks, int count);
+enum { TAP_NETS = 64 };
 int tap_error(void);
 const wchar_t *tap_help(int error, int chinese);
 int tap_selftest(void); /* no device, registry or route access */

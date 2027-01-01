@@ -21,14 +21,19 @@ release = (HERE / "native/release.h").read_text(encoding="utf-8")
 VERSION = re.search(r'CLASSIC_VERSION "([\d.]+)"', release)[1] + "-r" + re.search(r"CLASSIC_REVISION (\d+)", release)[1]
 
 exe = (CACHE / "build-x86/hahascale-classic.exe").read_bytes()
-pe = struct.unpack_from("<I", exe, 60)[0]
-if exe[:2] != b"MZ" or exe[pe:pe + 4] != b"PE\0\0" or struct.unpack_from("<H", exe, pe + 4)[0] != 0x014C:
-    raise ValueError("Not a 32-bit Windows program")
+cli = (CACHE / "build-x86/hahascale-cli.exe").read_bytes()
+for program in (exe, cli):
+    pe = struct.unpack_from("<I", program, 60)[0]
+    if program[:2] != b"MZ" or program[pe:pe + 4] != b"PE\0\0" or struct.unpack_from("<H", program, pe + 4)[0] != 0x014C:
+        raise ValueError("Not a 32-bit Windows program")
 if b"haha2.cc.cd" not in exe or b"classic.example.test" in exe or VERSION.encode() not in exe:
     raise ValueError("Not a current production build")
+if b"haha2.cc.cd" not in cli or b"HAHASCALE_TEST" in cli or "HAHASCALE_TEST".encode("utf-16-le") in cli or VERSION.encode() not in cli:
+    raise ValueError("Not a current production build of the command")
 font = (CACHE / "hahascale-xp.ttf").read_bytes()
 files = {
     "hahascale.exe": exe,
+    "cli/hahascale.exe": cli,
     "START-HERE.txt": readme(HERE / "XP.md"),
     **run_path(str(HERE / "driver_files.py"))["driver_files"](),
     "Licenses/MbedTLS.txt": (CACHE / TLS / "LICENSE").read_bytes(),

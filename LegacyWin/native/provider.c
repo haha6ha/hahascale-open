@@ -23,6 +23,8 @@ typedef struct {
 } Datagram;
 static Datagram flows[MAX_UDP];
 static int active;
+static Net shared[LAN_SHARED];
+static int shared_count;
 static DWORD last;
 static MIB_IPADDRTABLE *interfaces;
 static int u16(const Byte *b){return (b[0]<<8)+b[1];}
@@ -73,6 +75,28 @@ int provider_public(const Byte *p){
     return !GetBestRoute(dest,0,&route) && route.dwForwardType==MIB_IPROUTE_TYPE_INDIRECT &&
            route.dwForwardNextHop!=dest;
 }
+int provider_private(const Byte *p){
+    return p[0]==10 || (p[0]==172 && p[1]>=16 && p[1]<=31) || (p[0]==192 && p[1]==168);
+}
+/* Never this computer itself, nor everyone in a network at once. */
+static int lan_allowed(const Byte *p,const MIB_IPADDRTABLE *t){
+    DWORD dest;
+    uint32_t at=(uint32_t)u16(p)<<16|u16(p+2);
+    int inside=0;
+    memcpy(&dest,p,4);
+    for(int i=0;i<shared_count;i++)inside|=net_has(shared[i],at);
+    if(!inside || !provider_private(p) || !t)return 0;
+    for(DWORD i=0;i<t->dwNumEntries;i++){
+        const MIB_IPADDRROW *row=t->table+i;
+        if(dest==row->dwAddr)return 0;
+        if(row->dwAddr && ntohl(row->dwMask)<0xfffffffeUL && !((dest^row->dwAddr)&row->dwMask) &&
+           (dest==(row->dwAddr&row->dwMask) || dest==(row->dwAddr|~row->dwMask)))return 0;
+    }
+    return 1;
+}
+int provider_open(const Byte *p){
+    return provider_private(p)?!classic_cancelled() && lan_allowed(p,interfaces):provider_public(p);
+}
 static void release_flow(Datagram *f){
     if(f->slot)closesocket(f->socket);
     memset(f,0,sizeof(*f));
@@ -81,10 +105,20 @@ void provider_drop(int slot){
     for(int i=0;i<MAX_UDP;i++)if(flows[i].slot==slot)release_flow(flows+i);
     provider_tcp_drop(slot);
 }
-void provider_close(void){
-    active=0;
-    for(int i=0;i<MAX_UDP;i++)release_flow(flows+i);
-    provider_tcp_close();free(interfaces);interfaces=NULL;
+static void sweep(int lan){
+    for(int i=0;i<MAX_UDP;i++)if(flows[i].slot && provider_private(flows[i].key+4)==lan)release_flow(flows+i);
+    provider_tcp_sweep(lan);
+    if(active || shared_count)return;
+    free(interfaces);interfaces=NULL;
+}
+void provider_close(void){active=0;sweep(0);}
+int provider_lan(const Net *nets,int count){
+    if(count==shared_count && (!count || !memcmp(nets,shared,count*sizeof(*nets))))return 1;
+    shared_count=0;sweep(1);
+    if(!count)return 1;
+    if(!refresh_interfaces())return 0;
+    memcpy(shared,nets,count*sizeof(*nets));shared_count=count;
+    return 1;
 }
 int provider_begin(void){
     provider_close();
@@ -93,6 +127,7 @@ int provider_begin(void){
     return 1;
 }
 void provider_reply(int slot,const Byte *p,int n){
+    if(provider_private(p+12)){if(provider_open(p+12))lan_reply(slot,p,n);return;}
     if(active && !classic_cancelled() && n<=HS_IP_MTU && packet_valid(p,n,slot,0) &&
        provider_public(p+12))exit_host_reply(slot,p,n);
 }
@@ -121,8 +156,7 @@ static Datagram *find_flow(int slot,const Byte *p,DWORD now){
     empty->slot=slot;empty->socket=fd;empty->touched=now;memcpy(empty->key,p+12,12);
     return empty;
 }
-int provider_send(int slot,const Byte *p,int n){
-    if(n>HS_IP_MTU || !packet_valid(p,n,slot,1) || !provider_public(p+16))return 0;
+static int forward(int slot,const Byte *p,int n){
     if(p[9]==6)return provider_tcp_send(slot,p,n);
     if(p[9]!=17)return 0;
     DWORD now=GetTickCount();
@@ -135,6 +169,12 @@ int provider_send(int slot,const Byte *p,int n){
     f->touched=now;
     return 1;
 }
+int provider_send(int slot,const Byte *p,int n){
+    return n<=HS_IP_MTU && packet_valid(p,n,slot,1) && provider_public(p+16) && forward(slot,p,n);
+}
+int provider_lan_send(int slot,const Byte *p,int n){
+    return provider_private(p+16) && provider_open(p+16) && forward(slot,p,n);
+}
 static void header(Byte *p,const Byte *key,int n){
     memset(p,0,28);p[0]=0x45;p[6]=64;p[8]=64;p[9]=17;
     put(p+2,n+28);memcpy(p+12,key+4,4);memcpy(p+16,key,4);
@@ -143,9 +183,9 @@ static void header(Byte *p,const Byte *key,int n){
     put(p+26,udp?udp:65535);
 }
 int provider_tick(void){
-    if(!active || classic_cancelled())return 0;
+    if((!active && !shared_count) || classic_cancelled())return 0;
     DWORD now=GetTickCount();
-    if(now-last>=1000 && !refresh_interfaces()){provider_close();return 0;}
+    if(now-last>=1000 && !refresh_interfaces()){provider_close();provider_lan(NULL,0);return 0;}
     provider_tcp_tick();
     int budget=64;
     for(int i=0;i<MAX_UDP && budget && !classic_cancelled();i++){
@@ -186,5 +226,10 @@ int provider_selftest(void){
         if(!packet_valid(p,n+28,4,0) || packet_valid(p,n+28,3,0) || u16(p+20)!=53 ||
            u16(p+22)!=0xc011 || !u16(p+26))return 0;
     }
-    return !active && !provider_send(4,p,28) && provider_tcp_selftest();
+    static const Byte host[4]={192,168,1,20},router[4]={192,168,1,1},all[4]={192,168,1,255},other[4]={192,168,2,1};
+    t.table[0].dwAddr=inet_addr("192.168.1.20");t.table[0].dwMask=inet_addr("255.255.255.0");
+    shared[0]=(Net){0xc0a80100,24};shared_count=1;
+    int lan=lan_allowed(router,&t) && !lan_allowed(host,&t) && !lan_allowed(all,&t) && !lan_allowed(other,&t);
+    shared_count=0;
+    return lan && !active && !provider_send(4,p,28) && provider_tcp_selftest();
 }

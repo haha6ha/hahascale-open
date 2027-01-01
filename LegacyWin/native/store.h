@@ -16,8 +16,13 @@ int store_save_keys(const char *account,const DeviceKeys *keys);
 /* One small file, sealed when it has a purpose. Returns its length, 0 when
  * there is none, -1 when it cannot be used. */
 int store_read(const WCHAR *name,const char *purpose,char *out,int limit);
+/* The accounts with a kept sign-in, vpn\\<account>.login. */
+int store_logins(char (*accounts)[25],int limit);
 /* data NULL removes the file. */
 int store_write(const WCHAR *name,const char *purpose,const char *data,int n);
+/* Saves the installer of an update. Its folder is emptied before and at the next start. */
+int store_update(const char *name,const char *data,int n,WCHAR path[MAX_PATH]);
+void store_clean_update(void);
 /* SHA-256 of a text, in upper case. */
 void store_digest(const char *text,WCHAR out[65]);
 int store_selftest(void);

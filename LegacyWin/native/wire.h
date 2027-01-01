@@ -16,7 +16,9 @@ int wire_write(const unsigned char *packet, int n);
 int wire_read(unsigned char packet[2049], int wait_ms);
 
 /* ---- for every thread ---- */
-cJSON *wire_releases(void);
+/* A public file: of the web site, or of github.com, whose redirects are followed.
+ * NULL when it cannot be had within ms. The caller frees it. progress hears the bytes so far. */
+char *wire_get(const char *path,int github,int limit,unsigned ms,int *size,void (*progress)(int));
 typedef struct {
     char account[25],username[100],token[44];
     long long until; /* Unix milliseconds, 0 for this run only */
@@ -40,6 +42,8 @@ unsigned wire_restore(const WireLogin *login);
 /* Takes the user of a sign-in answer. 0 when it is not usable. */
 unsigned wire_adopt(const cJSON *reply);
 void wire_forget(void);
+void wire_end(const WireLogin *login); /* signs out one that is not in use */
+int wire_reach(int v6); /* ms to an encrypted connection with the server, -1 without */
 int wire_expired(void);
 void wire_language(int english);
 

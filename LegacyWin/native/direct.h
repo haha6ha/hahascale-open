@@ -15,6 +15,7 @@ enum { PATH_RELAY, PATH_P2P, PATH_LAN };
 int direct_active(int slot); /* preferred, confirmed path for this peer */
 /* Round trip of a probe that was sent after this tick count, or -1. */
 int direct_probe(int slot, unsigned long since);
+int direct_port(void); /* of the own socket, or 0 */
 int direct_granted(int slot); /* 1 while a direct path may be probed */
 int direct_fallback(int slot); /* relay while retrying direct probes */
 int direct_selftest(void); /* 1 pass */

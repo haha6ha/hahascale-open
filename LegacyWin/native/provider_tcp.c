@@ -25,6 +25,9 @@ typedef struct {
     Byte upload[CAPACITY],unacked[CAPACITY];
 } Flow;
 static Flow flows[MAX_FLOWS];
+static struct { int self,count; unsigned short port[DOORS],listener; } doors;
+/* Of each flow to a door: local port and slot, and the port it came to. */
+static volatile LONG caller[MAX_FLOWS],called[MAX_FLOWS];
 
 static unsigned word(const Byte *p) { return (unsigned)p[0]*256+p[1]; }
 static uint32_t number(const Byte *p) { return (uint32_t)word(p)<<16 | word(p+2); }
@@ -64,6 +67,7 @@ static int valid_input(int slot,const Byte *p,int n) {
         (p[32]>>4)<5 || 20+4*(p[32]>>4)>n || checksum(p,20,0) || transport(p,n)) return 0;
     return 1;
 }
+static int mine(const Byte *address) { return doors.self && word(address)==0x0acb && word(address+2)==(unsigned)doors.self; }
 static void emit(const Key *key,uint32_t seq,uint32_t ack,unsigned flags,
                  unsigned window,const Byte *ring,unsigned count) {
     Byte p[MTU]={0};
@@ -82,11 +86,12 @@ static void emit(const Key *key,uint32_t seq,uint32_t ack,unsigned flags,
         if (count>first) memcpy(p+header+first,ring,count-first);
     }
     put(p+10,checksum(p,20,0));put(p+36,transport(p,(int)n));
-    provider_reply(key->slot,p,(int)n);
+    if (mine(key->endpoint)) classic_send(p,(int)n); else provider_reply(key->slot,p,(int)n);
     SecureZeroMemory(p,n);
 }
 static void stop(Flow *f) {
     if (!f->key.slot) return;
+    InterlockedExchange(&caller[f-flows],0); /* before another program can get the port */
     if (f->socket!=INVALID_SOCKET) closesocket(f->socket);
     SecureZeroMemory(f,sizeof(*f));
 }
@@ -213,7 +218,7 @@ static int connected(Flow *f,int immediate,DWORD now) {
     if (getsockopt(f->socket,SOL_SOCKET,SO_ERROR,(char *)&error,&length) || error ||
             getsockname(f->socket,(struct sockaddr *)&local,&localSize) || localSize!=(int)sizeof(local) ||
             local.sin_family!=AF_INET || !memcmp(&local.sin_addr,f->key.endpoint,4) ||
-            !provider_public(f->key.endpoint)) return 0;
+            (!mine(f->key.endpoint) && !provider_open(f->key.endpoint))) return 0;
     f->connected=1;
     f->next++;f->due=now+900;
     transmit(f,f->base,SYN,0);
@@ -232,12 +237,22 @@ static int dial(Flow *f,DWORD now) {
     dest.sin_family=AF_INET;
     memcpy(&dest.sin_addr,f->key.endpoint,4);
     memcpy(&dest.sin_port,f->key.endpoint+6,2);
+    if (mine(f->key.endpoint)) {
+        struct sockaddr_in from={0};
+        int size=sizeof(from);
+        from.sin_family=AF_INET;
+        from.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+        if (bind(f->socket,(struct sockaddr *)&from,sizeof(from)) || getsockname(f->socket,(struct sockaddr *)&from,&size)) return 0;
+        InterlockedExchange(&called[f-flows],(LONG)word(f->key.endpoint+6));
+        InterlockedExchange(&caller[f-flows],(LONG)((unsigned)ntohs(from.sin_port)<<16|(unsigned)f->key.slot));
+        dest.sin_addr=from.sin_addr;
+        dest.sin_port=htons(doors.listener);
+    }
     if (!connect(f->socket,(const struct sockaddr *)&dest,sizeof(dest))) return connected(f,1,now);
     int error=WSAGetLastError();
     return error==WSAEWOULDBLOCK || error==WSAEINPROGRESS;
 }
-int provider_tcp_send(int slot,const Byte *p,int n) {
-    if (!valid_input(slot,p,n) || !provider_public(p+16)) return 0;
+static int come(int slot,const Byte *p,int n) {
     Key key;
     key.slot=slot;
     memcpy(key.endpoint,p+16,8);
@@ -266,6 +281,38 @@ int provider_tcp_send(int slot,const Byte *p,int n) {
     else emit(&key,0,number(p+24)+(unsigned)n-start+!!(flags&SYN)+!!(flags&FIN),RST|ACK,0,NULL,0);
     return 1;
 }
+int provider_tcp_send(int slot,const Byte *p,int n) {
+    return valid_input(slot,p,n) && !mine(p+16) && provider_open(p+16) && come(slot,p,n);
+}
+int provider_door_send(int slot,const Byte *p,int n) {
+    return valid_input(slot,p,n) && provider_door(p) && come(slot,p,n);
+}
+int provider_door(const Byte *p) {
+    if (!mine(p+16)) return 0;
+    for (int i=0;i<doors.count;i++) if (word(p+22)==doors.port[i]) return 1;
+    return 0;
+}
+int provider_serving(void) { return doors.count>0; }
+void provider_doors(int self,const unsigned short *ports,int count,unsigned short listener) {
+    Byte p[24]={0};
+    int moved=self!=doors.self || listener!=doors.listener;
+    for (int i=0;moved && i<MAX_FLOWS;i++) if (flows[i].key.slot && mine(flows[i].key.endpoint)) stop(&flows[i]);
+    doors.self=self;doors.count=count;doors.listener=listener;
+    if (count) memcpy(doors.port,ports,(size_t)count*sizeof(*ports));
+    for (int i=0;i<MAX_FLOWS;i++) if (flows[i].key.slot && mine(flows[i].key.endpoint)) {
+        memcpy(p+16,flows[i].key.endpoint,4);memcpy(p+22,flows[i].key.endpoint+6,2);
+        if (!provider_door(p)) reset_flow(&flows[i]);
+    }
+}
+int provider_who(unsigned short source,int *slot,int *port) {
+    for (int i=0;source && i<MAX_FLOWS;i++) {
+        unsigned now=(unsigned)InterlockedCompareExchange(&caller[i],0,0);
+        if (now>>16!=source) continue;
+        *slot=(int)(now&65535);*port=(int)InterlockedCompareExchange(&called[i],0,0);
+        return (unsigned)InterlockedCompareExchange(&caller[i],0,0)==now;
+    }
+    return 0;
+}
 static void service(Flow *f,DWORD now) {
     if (f->lingering) {
         if (now-f->lingerStart>=5000) stop(f);
@@ -273,6 +320,7 @@ static void service(Flow *f,DWORD now) {
     }
     DWORD timeout=!f->connected?10000:!f->established?25000:
         f->clientFin || f->ourFin?60000:180000;
+    if (f->established && mine(f->key.endpoint)) timeout=f->clientFin || f->ourFin?300000:7200000; /* a terminal may rest for long */
     if (now-f->last>timeout) { reset_flow(f); return; }
     if (!f->connected) {
         if (!connected(f,0,now)) reset_flow(f);
@@ -305,8 +353,8 @@ void provider_tcp_drop(int slot) {
     if (slot<=0 || slot>=65534) return;
     for (int i=0;i<MAX_FLOWS;i++) if (flows[i].key.slot==slot) stop(&flows[i]);
 }
-void provider_tcp_close(void) {
-    for (int i=0;i<MAX_FLOWS;i++) stop(&flows[i]);
+void provider_tcp_sweep(int lan) {
+    for (int i=0;i<MAX_FLOWS;i++) if (flows[i].key.slot && !mine(flows[i].key.endpoint) && provider_private(flows[i].key.endpoint)==lan) stop(&flows[i]);
 }
 int provider_tcp_selftest(void) {
     /* Pure parsing test. No dialer, system clock, provider callbacks or live state. */

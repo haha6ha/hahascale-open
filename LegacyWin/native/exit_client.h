@@ -17,6 +17,7 @@ void exit_client_discover(void);
 void exit_client_probe(int peer);
 int exit_client_answered(int peer);
 void exit_client_selected(ExitSelection *selection);
+int exit_client_grant(int peer, ExitSelection *grant);
 int exit_client_searching(void);
 int exit_client_offered(int peer, const char *id);
 int exit_client_select(int peer, const char *id); /* 0 explicitly deselects */

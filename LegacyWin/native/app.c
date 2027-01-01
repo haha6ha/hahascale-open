@@ -11,7 +11,7 @@ App A;
 int english;
 static Node *tree;
 static struct { char *text; ULONGLONG from; } bubble; /* from 0: not shown yet */
-static struct { char *text; Act yes; } ask;
+static struct { char *text; Act yes,no; } ask;
 static struct { int on; Menu menu; float x,y; } popup;
 static struct { int on; char name[300]; Box at; } tip,nextTip;
 static struct { int on,dragging,bar,has,pressed; float x,y,last; char key[48],name[700]; float height,content; Box box; } grab;
@@ -157,19 +157,33 @@ void approve(const char *words,Act yes) {
     popup.on=0;
     stop_editing();
     lstrcpynA(focus,L("确认","Confirm"),sizeof(focus)); focused=1;
-    free(ask.text); free((char*)ask.yes.s);
+    free(ask.text); free((char*)ask.yes.s); free((char*)ask.no.s);
+    memset(&ask,0,sizeof(ask));
     ask.text=copy; ask.yes=yes;
     A.dirty=1;
 }
+/* For a question whose "no" matters as well. */
+void ask_either(const char *words,Act yes,Act no) {
+    no=own(no);
+    approve(words,yes);
+    ask.no=no;
+}
+const char *asking(void) { return ask.text; }
 void unask(int yes) {
-    Act act=ask.yes;
+    Act act=yes?ask.yes:ask.no,other=yes?ask.no:ask.yes;
     char *words=ask.text;
     focused=0; A.dirty=1;
     memset(&ask,0,sizeof(ask));
-    if (words && yes) fire(act);
-    free(words); free((char*)act.s);
+    if (words) fire(act);
+    free(words); free((char*)act.s); free((char*)other.s);
 }
-void popup_off(void) { popup.on=0; unask(0); }
+/* The question goes without an answer. */
+void popup_off(void) {
+    Act none={0};
+    free((char*)ask.no.s);
+    ask.no=none;
+    popup.on=0; unask(0);
+}
 static DO(answer) { unask(n); }
 static DO(close_menu) { popup.on=0; focused=0; A.dirty=1; }
 static DO(menu_pick) {
@@ -198,20 +212,15 @@ void drop_menu(Menu menu) {
 
 static DO(sheet_back) { A.screen.back(NULL,0); }
 static DO(sheet_refresh) { if (A.screen.refresh) A.screen.refresh(NULL,0); }
-static DO(update_open) {
-    const char *url=SITE "/downloads.html#windows";
-    if (!A.demo && win_browse(url)) { A.release=0; A.checked=GetTickCount(); A.dirty=1; }
-    else say(fmt("%s%s",L("请在浏览器打开 ","Open in your browser: "),url));
-}
-static DO(update_later) { A.release=0; A.checked=GetTickCount(); A.dirty=1; }
 static Node *release_notice(const char *page) {
     if (!A.release || (strcmp(page,"login") && strcmp(page,"home") && strcmp(page,"account"))) return NULL;
     const char *words=A.words[english];
-    Node *body=COL(bold(text(fmt("%s%d.%d.%d",L("有新版本  ·  hahascale ","Update available  ·  hahascale "),
-                                 A.version[0],A.version[1],A.version[2]),15,T_INK)),
+    Node *body=COL(bold(text(fmt("%s%d.%d.%d-r%d",L("有新版本  ·  hahascale ","Update available  ·  hahascale "),
+                                 A.found.version[0],A.found.version[1],A.found.version[2],A.found.version[3]),15,T_INK)),
                    *words?top(text(words,14,T_MUTED),6):NULL,
-                   WRAP(top(primary(L("前往网页更新","Update on the website"),ACT0(update_open)),8),
-                        margin(button(L("稍后","Later"),ACT0(update_later)),6,8,6,0)));
+                   A.updating?top(text(fmt("%s%d%%",L("正在下载更新… ","Downloading the update… "),A.updating-1),14,T_VIOLET),10):
+                   WRAP(top(primary(L("立即更新","Update now"),ACT0(install_update)),8),
+                        margin(button(L("稍后","Later"),ACT0(later_release)),6,8,6,0)));
     float x=strcmp(page,"account")?12:0;
     return margin(card(body,12),x,8,x,0);
 }

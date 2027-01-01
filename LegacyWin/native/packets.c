@@ -13,6 +13,13 @@ static unsigned sum(const Byte *p,int n,unsigned acc){
     return (~acc)&65535;
 }
 static unsigned transport(const Byte *p,int n){return sum(p+12,n-12,(unsigned)(p[9]+n-20));}
+int packet_lan(const Byte *p,int n){
+    if(!p || n<28 || p[0]!=0x45 || u16(p+2)!=n || (u16(p+6)&0xbfff) || !p[8] || sum(p,20,0))return 0;
+    if(p[9]==1)return (p[20]==8 || !p[20] || p[20]==3) && !sum(p+20,n-20,0);
+    if(!u16(p+20) || !u16(p+22))return 0;
+    if(p[9]==17)return u16(p+24)==n-20 && (!u16(p+26) || !transport(p,n));
+    return p[9]==6 && n>=40 && (p[32]>>4)>=5 && 20+4*(p[32]>>4)<=n && !transport(p,n);
+}
 int packet_valid(const Byte *p,int n,int self,int outgoing){
     if(!p || self<=0 || self>=65534 || n<28 || n>65535 || p[0]!=0x45 || u16(p+2)!=n ||
         (u16(p+6)&0xbfff) || !p[8] || sum(p,20,0))return 0;
@@ -29,7 +36,8 @@ int packet_valid(const Byte *p,int n,int self,int outgoing){
 }
 /* RFC 6691. Cap existing SYN/SYN-ACK MSS offers on both sides to the
  * effective IP MTU minus the fixed IPv4/TCP headers. Do not add options. */
-int packet_mss(Byte *p,int n){
+int packet_mss(Byte *p,int n){return packet_clamp(p,n,HS_IP_MTU-40);}
+int packet_clamp(Byte *p,int n,int mss){
     if(!p || n<28)return 0;
     if(p[9]!=6)return 1;
     if(n<40)return 0;
@@ -47,8 +55,8 @@ int packet_mss(Byte *p,int n){
         }
         i+=p[i+1];
     }
-    if(field && u16(p+field)>HS_IP_MTU-40){
-        put(p+field,HS_IP_MTU-40);
+    if(field && u16(p+field)>mss){
+        put(p+field,mss);
         put(p+36,0);put(p+36,transport(p,n));
     }
     return 1;

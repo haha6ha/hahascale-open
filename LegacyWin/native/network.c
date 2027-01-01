@@ -12,7 +12,6 @@
 #include "provider.h"
 #include "direct.h"
 #include "wire.h"
-extern void classic_send(const unsigned char *p,int n);
 typedef unsigned char Byte;
 static ClassicSnapshot *current;
 static unsigned long control;
@@ -174,14 +173,14 @@ void network_probe(int slot){
     }
     exit_client_probe(slot);
 }
-static void deliver(const Byte *p,int n){
+void network_deliver(const Byte *p,int n){
     if(current->adapter && tap_write(p,n)<0)close_card(TAP_IO);
 }
 void network_inbound(const Byte *p,int n){
     if(!current || !current->adapter || n>1280 || !packet_valid(p,n,current->self,0))return;
     Byte copy[1280];
     memcpy(copy,p,n);
-    if(packet_mss(copy,n))deliver(copy,n);
+    if(packet_mss(copy,n))network_deliver(copy,n);
 }
 int network_envelope(const Byte *p,int n){
     if(n<28 || p[9]!=17 || (word(p+20)!=48373 && word(p+22)!=48373))return 0;
@@ -194,7 +193,12 @@ int network_envelope(const Byte *p,int n){
     }
     return 1;
 }
+static int own(int slot){
+    const ClassicDevice *d=device(slot);
+    return d && !d->shared;
+}
 static void local_packet(Byte *p,int n){
+    if(lan_leave(p,n,own))return;
     if(!packet_valid(p,n,current->self,1))return;
     int internal=word(p+16)==0x0acb;
     if(internal){
@@ -205,7 +209,7 @@ static void local_packet(Byte *p,int n){
     }else if(!current->routed || exit_client_state()!=LEASE_READY || !memcmp(p+16,&control,4))return;
     if(n>HS_IP_MTU){
         Byte feedback[56];
-        if(packet_too_big(feedback,p,n,current->self))deliver(feedback,56);
+        if(packet_too_big(feedback,p,n,current->self))network_deliver(feedback,56);
         return;
     }
     if(!packet_mss(p,n))return;
@@ -218,7 +222,8 @@ void network_tick(void){
         exit_host_tick();
         if(!provider_tick())pause_host();
         else current->exitUsers=exit_host_count();
-    }
+    }else if(lan_sharing())provider_tick();
+    else if(provider_serving())provider_tcp_tick();
     DWORD now=GetTickCount();
     if(looking && !current->adapter){
         exit_client_tick();

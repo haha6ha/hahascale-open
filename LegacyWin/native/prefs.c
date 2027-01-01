@@ -51,6 +51,7 @@ const char *duration_label(int days) {
 }
 static const char *language_name(int v) { return v==LANG_ZH?"简体中文":v==LANG_EN?"English":L("跟随系统","Use system language"); }
 static const char *theme_name(int v) { return v==THEME_LIGHT?L("浅色","Light"):v==THEME_DARK?L("深色","Dark"):L("跟随系统","Use system theme"); }
+static const char *source_name(int github) { return github?"GitHub":L("官网","Official website"); }
 static const char *share_name(int v) {
     return v==SHARE_ONCE?L("仅本次连接","This connection only"):v==SHARE_ALWAYS?L("始终开启","Always on"):L("关闭","Off");
 }
@@ -220,6 +221,20 @@ static DO(flip_update_check) {
     if (now) check_release(0);
     else A.release=0;
 }
+
+static DO(choose_source) {
+    if (!save_update_source(n)) { say(L("无法保存设置。","Could not save the setting.")); return; }
+    A.updateGithub=n;
+    A.release=0; A.checked=0;
+    draw_settings();
+    check_release(0);
+}
+static Node *sources_page(void) {
+    Node *n=COL(bottom(hint(L("检查更新和下载安装包都使用这里的选择。","Used to check for updates and to download them.")),12));
+    for (int i=0;i<2;i++) add(n,bottom(choice(source_name(i),i==A.updateGithub,ACT(choose_source,NULL,i)),9));
+    return n;
+}
+static DO(update_sources) { preference("account-update",L("更新来源","Update source"),NULL,sources_page); }
 
 /* ---- kept by the server ---- */
 
@@ -506,6 +521,7 @@ static Node *settings_page(void) {
         switch_row(L("自动检查更新","Check for updates automatically"),
                    L("每次启动时检查，有新版本时在页面内提示。","Checks at every start and shows a notice when there is a new version."),
                    A.updateCheck,1,ACT0(flip_update_check)),
+        option(L("更新来源","Update source"),source_name(A.updateGithub),ACT0(update_sources)),
         off(option(L("网络显示名","Network name"),name,ACT0(edit_network)),!ready),
         off(option(L("接收新邀请","Receive new invites"),receive,ACT0(invites)),!ready),
         off(option(L("Windows 登录有效期","Windows session length"),length,ACT0(session_length)),!ready || !days));

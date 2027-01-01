@@ -110,7 +110,7 @@ static int check_release(int compat) {
             if (current.updateSerial != serial + 1) return 0;
             if (!compat) return release->state == REVIEW_ABSENT && !release->filename[0] && !release->digest[0];
             return release->state == REVIEW_NEW &&
-                !strcmp(release->filename, "hahascale-Windows-All-2.2.0-r2.zip") &&
+                !strcmp(release->filename, "hahascale-Windows-UltraCompat-99.0.0-r2-Setup.exe") &&
                 !strcmp(release->digest, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
         }
         Sleep(25);

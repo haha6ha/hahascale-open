@@ -13,6 +13,7 @@ void network_command(int action,int slot,const char *id);
 void network_restore(const ExitSelection *exit);
 void network_probe(int slot); /* see exit_client_answered */
 void network_end(NetworkResume *resume);
+void network_deliver(const unsigned char *p,int n);
 void network_tick(void);
 void network_inbound(const unsigned char *p,int n);
 int network_envelope(const unsigned char *p,int n);

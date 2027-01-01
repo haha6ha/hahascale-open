@@ -36,6 +36,8 @@ static struct {
     DWORD control;
     MIB_IPFORWARDROW physical, owned[3];
     int routes, exitActive, changed[3];
+    struct { MIB_IPFORWARDROW row; int changed; } nets[TAP_NETS];
+    int netCount;
 } tap;
 static int errorCode;
 
@@ -214,6 +216,7 @@ static int inspect_routes(int opening,int exiting) {
         const MIB_IPFORWARDROW *row=&t->table[i];
         int owned=0;
         for (int j=0;j<tap.routes;j++) if (same_route(row,&tap.owned[j])) { seen++; owned=1; break; }
+        for (int j=0;!owned && j<tap.netCount;j++) owned=same_route(row,&tap.nets[j].row);
         if (owned) continue;
         DWORD dest=ntohl(row->dwForwardDest),mask=ntohl(row->dwForwardMask);
         if (row->dwForwardIfIndex==tap.index && dest==NET_POOL && mask==NET_MASK &&
@@ -224,6 +227,11 @@ static int inspect_routes(int opening,int exiting) {
             if (!opening && row->dwForwardDest==tap.ip && mask==0xffffffffUL &&
                     (ntohl(row->dwForwardNextHop)>>24)==127) continue;
             if (overlaps(dest,mask)) { result=TAP_CONFLICT; break; }
+        } else if (!opening && dest==0x0affffffUL && mask==0xffffffffUL &&
+                (row->dwForwardNextHop==tap.ip || automatic(row->dwForwardNextHop))) {
+            /* XP adds the broadcast address of the whole of 10.0.0.0/8 with our address. A minute
+             * later it also sets an automatic address and sends this route there. */
+            continue;
         } else if (dest<0xe0000000UL && !automatic(row->dwForwardDest) && (opening || !mask || (dest&NET_MASK)!=NET_POOL)) {
             result=TAP_CONFIG; break;
         }
@@ -242,13 +250,18 @@ static int has_subnet(MIB_IPFORWARDROW *row) {
         row->dwForwardType==MIB_IPROUTE_TYPE_DIRECT &&
         row->dwForwardDest==htonl(NET_POOL) && row->dwForwardMask==htonl(NET_MASK);
 }
-static int add_route(DWORD network,DWORD mask,DWORD next,DWORD index,DWORD type,DWORD metric) {
+static DWORD create_route(MIB_IPFORWARDROW *out,DWORD network,DWORD mask,DWORD next,DWORD index,DWORD type,DWORD metric) {
     MIB_IPFORWARDROW row={0};
     row.dwForwardDest=network;row.dwForwardMask=mask;row.dwForwardNextHop=next;
     row.dwForwardIfIndex=index;row.dwForwardType=type;row.dwForwardProto=MIB_IPPROTO_NETMGMT;
     row.dwForwardMetric1=metric;
     row.dwForwardMetric2=row.dwForwardMetric3=row.dwForwardMetric4=row.dwForwardMetric5=(DWORD)-1;
-    DWORD rc=CreateIpForwardEntry(&row);
+    *out=row;
+    return CreateIpForwardEntry(&row);
+}
+static int add_route(DWORD network,DWORD mask,DWORD next,DWORD index,DWORD type,DWORD metric) {
+    MIB_IPFORWARDROW row;
+    DWORD rc=create_route(&row,network,mask,next,index,type,metric);
     if (rc) return fail(permission(rc,TAP_ROUTE));
     tap.changed[tap.routes]=0;
     tap.owned[tap.routes++]=row;
@@ -256,8 +269,7 @@ static int add_route(DWORD network,DWORD mask,DWORD next,DWORD index,DWORD type,
 }
 /* Delete only rows we actually inserted and still recognize. A third-party
  * replacement must not be deleted, even when its prefix is identical. */
-static int remove_one(int index) {
-    const MIB_IPFORWARDROW *row=&tap.owned[index];
+static int remove_one(const MIB_IPFORWARDROW *row,int *changed) {
     int deleted=0;
     for (int attempt=0;attempt<4;attempt++) {
         MIB_IPFORWARDTABLE *t=table();
@@ -265,14 +277,14 @@ static int remove_one(int index) {
         MIB_IPFORWARDROW *match=NULL;
         for (DWORD i=0;i<t->dwNumEntries;i++) {
             if (!route_key(row,&t->table[i])) continue;
-            if (match || !same_route(row,&t->table[i])) tap.changed[index]=1;
+            if (match || !same_route(row,&t->table[i])) *changed=1;
             match=&t->table[i];
         }
         if (!match) { free(t); return 1; }
-        if (deleted || tap.changed[index] || attempt==3) {
+        if (deleted || *changed || attempt==3) {
             /* A modified or recreated row must not be deleted, even if
              * somebody changes it back before the next cleanup pass. */
-            if (deleted) tap.changed[index]=1;
+            if (deleted) *changed=1;
             free(t);
             break;
         }
@@ -285,7 +297,7 @@ static int remove_one(int index) {
 static int remove_routes(void) {
     tap.exitActive=0;
     for (int i=tap.routes-1;i>=0;--i) {
-        if (!remove_one(i)) continue;
+        if (!remove_one(&tap.owned[i],&tap.changed[i])) continue;
         --tap.routes;
         for (int j=i;j<tap.routes;j++) {
             tap.owned[j]=tap.owned[j+1];
@@ -297,6 +309,34 @@ static int remove_routes(void) {
     return 1;
 }
 
+/* Somebody else's change of such a route is theirs to undo. */
+static void remove_net(int i) {
+    remove_one(&tap.nets[i].row,&tap.nets[i].changed);
+    tap.nets[i]=tap.nets[--tap.netCount];
+}
+int tap_nets(const unsigned long *nets,const unsigned long *masks,int count) {
+    MIB_IPFORWARDROW link;
+    int ok=1;
+    for (int i=tap.netCount-1;i>=0;i--) {
+        int wanted=0;
+        for (int j=0;j<count;j++) wanted|=nets[j]==tap.nets[i].row.dwForwardDest && masks[j]==tap.nets[i].row.dwForwardMask;
+        if (!wanted) remove_net(i);
+    }
+    if (!count) return 1;
+    MIB_IPFORWARDTABLE *t=table();
+    if (!tap.device || !tap.added || !t || !has_subnet(&link)) { free(t); return 0; }
+    for (int j=0;j<count;j++) {
+        int there=0;
+        for (int i=0;i<tap.netCount;i++) there|=nets[j]==tap.nets[i].row.dwForwardDest && masks[j]==tap.nets[i].row.dwForwardMask;
+        for (DWORD i=0;i<t->dwNumEntries;i++) there|=nets[j]==t->table[i].dwForwardDest && masks[j]==t->table[i].dwForwardMask;
+        if (there) continue;
+        if (tap.netCount==TAP_NETS || create_route(&tap.nets[tap.netCount].row,nets[j],masks[j],htonl(NET_POOL|65534),tap.index,
+                MIB_IPROUTE_TYPE_INDIRECT,link.dwForwardMetric1)) { ok=0; continue; }
+        tap.nets[tap.netCount++].changed=0;
+    }
+    free(t);
+    return ok;
+}
 int tap_exit(int enabled,unsigned long controlIPv4) {
     if (!enabled) return remove_routes();
     if (!tap.device || !tap.added) return fail(TAP_DRIVER);
@@ -357,6 +397,7 @@ static void finish(Io *io) {
     memset(io,0,sizeof(*io));
 }
 void tap_close(void) {
+    while (tap.netCount) remove_net(tap.netCount-1);
     remove_routes();
     if (!tap.device) return;
     CancelIo(tap.device);

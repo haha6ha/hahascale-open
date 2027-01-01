@@ -18,6 +18,9 @@
 #include "transfer.h"
 #include "network.h"
 #include "tap.h"
+#include "nets.h"
+#include "sign.h"
+#include "hosts.h"
 
 #define FIELD(o,k) cJSON_GetObjectItemCaseSensitive((o),(k))
 #define YES(o,k) cJSON_IsTrue(FIELD(o,k))
@@ -58,6 +61,10 @@ const int classic_durations[9]={1,3,7,14,30,90,180,365,730};
 static int requestedDays;
 static int reloadRequested;
 static ClassicDevice favoriteRequest;
+static ClassicNet netWanted,netNow;
+static int netChanged;
+static char *lockRequest,*lockAnswer;
+static char lockMark[33],lockSeen[33];
 static char requestedId[25],pingId[25],mappedId[25],installation[65],selfId[25];
 static int selfSlot;
 static char username[128], password[4098], identity[25], owner_name[128];
@@ -184,7 +191,7 @@ static int handshake(unsigned long *server,unsigned long *lan) {
         strcpy(name,"Windows");
     for (char *p=name;*p;p++) if (*p=='"' || *p=='\\' || (unsigned char)*p<32) *p='-';
     snprintf(json,sizeof(json),"{\"os\":\"Windows\",\"clientVersion\":\"" CLASSIC_VERSION "\","
-             "\"name\":\"%s\",\"installation\":\"%s\",\"meshIPv6\":true,\"publicKey\":\"%s\"}",
+             "\"name\":\"%s\",\"installation\":\"%s\",\"meshIPv6\":false,\"publicKey\":\"%s\"}",
              name,installation,text);
     cJSON *ticket=wire_api("tunnel/ticket",json);
     SecureZeroMemory(json,sizeof(json));
@@ -238,6 +245,7 @@ static int refresh(void) {
         if (address==live.self) {
             if (ownFound || shared || !YES(d,"online") || strcmp(id,selfId)) goto invalid;
             ownFound=1;
+            snprintf(lockMark,sizeof(lockMark),"%s",str(d,"lock"));
         }
         if (live.count>=CLASSIC_MAX) continue;
         for (int i=0;i<live.count;++i)
@@ -329,6 +337,7 @@ void classic_send(const unsigned char *p,int n) {
     unsigned char frame[SECURE_FRAME_MAX];
     if (failed || classic_cancelled() || n<28) return;
     int peer=(int)word(p+18);
+    lan_note(p,n);
     if ((n=secure_seal(secure,peer,p,n,1,frame,uptime()))) carry(NULL,peer,frame,n);
 }
 void classic_exit(const unsigned char *p,int n) {
@@ -394,7 +403,13 @@ static void dispatch(const unsigned char *p,int n) {
         word(p+18)!=(unsigned)live.self || checksum(p,20)) return;
     int peer=(int)word(p+14);
     if (peer==live.self || peer<=0 || peer>=65534) return;
+    if (p[9]==17 && word(p+20)==LAN_PORT && word(p+22)==LAN_PORT) {
+        if (word(p+24)==(unsigned)n-20 && permitted(peer,0)) lan_arrive(peer,p+28,n-28);
+        return;
+    }
     if (p[9]==17 || p[9]==6) {
+        if(!lan_open(p,n))return;
+        if(p[9]==6 && permitted(peer,0) && provider_door(p)) {provider_door_send(peer,p,n);return;}
         if(live.adapter)network_inbound(p,n);
         else if(p[9]==17)game_receive(p,n);
         return;
@@ -434,10 +449,39 @@ static void control(const unsigned char *p,int n) {
     if (fresh) store_save_keys(identity,&keys);
     direct_control(p,n);
 }
+static void use_lock(void) {
+    unsigned char *devices;
+    int count=lock_signed(&devices);
+    if (!secure_lock(secure,devices,count,uptime())) failed=HS_ERROR_SETUP;
+    free(devices);
+    live.lockOn=lock_on();
+    live.waitingCount=lock_waiting(live.waiting,LOCK_WAITING);
+}
+/* The own row says when there is something new. Without an answer the known
+ * lock stays in use, and the next refresh asks again. */
+static void sync_lock(void) {
+    if (!strcmp(lockMark,lockSeen)) return;
+    if (lock_refresh(selfId)) strcpy(lockSeen,lockMark);
+    use_lock();
+}
 static int protect(void) {
     secure=secure_new(live.self,keys.secret);
     for (int i=0;secure && i<keys.count;i++) secure_know(secure,keys.known[i].id,keys.known[i].key);
-    return secure!=NULL;
+    if (!secure) return 0;
+    lockSeen[0]=0;
+    sync_lock(); use_lock();
+    return !failed;
+}
+static void lock_command(char *text) {
+    unsigned char public[32];
+    char key[65]="";
+    cJSON *ask=cJSON_Parse(text);
+    if (wg_public(public,keys.secret)) for (int i=0;i<32;i++) snprintf(key+2*i,3,"%02x",public[i]);
+    cJSON *reply=lock_act(ask,selfId,key);
+    char *answer=cJSON_PrintUnformatted(reply);
+    cJSON_Delete(ask); cJSON_Delete(reply); free(text);
+    use_lock();
+    lock(); free(lockAnswer); lockAnswer=answer; unlock();
 }
 
 static void stop_mapping(void) {
@@ -476,14 +520,16 @@ static void commands(void) {
     net=networkRequest; networkRequest.pending=0;
     ExitSelection restore=restoring;
     int trust=trusting; trusting=0;
+    char *locking=lockRequest; lockRequest=NULL;
     if (target>0) probeMode=requestedMode;
     unlock();
     if (trust) secure_trust(secure,trust,uptime());
+    if (locking) lock_command(locking);
     if (!target && !m.pending && mode==HS_DIRECT_SAVED && !check && !net.pending && !days && !trust) return;
     if (check) {
         live.update.state=REVIEW_BUSY;
         publish();
-        release_fetch(&live.update);
+        release_fetch(&live.update,0);
         live.updateSerial++;
     }
     if (live.error!=HS_ERROR_PREFS || mode!=HS_DIRECT_SAVED) live.error=HS_OK;
@@ -535,10 +581,12 @@ static void commands(void) {
 
 static int directory_request(void) {
     lock();
-    int reload=reloadRequested;
-    reloadRequested=0;
+    int reload=reloadRequested,settings=netChanged;
+    reloadRequested=netChanged=0;
+    netNow=netWanted;
     ClassicDevice target=favoriteRequest;
     unlock();
+    if(!reload && settings)nets_sync(&live,&netNow,selfId);
     if(!reload)return 0;
     live.refreshing=1;publish();
     if(reload==2){
@@ -570,6 +618,15 @@ static int loop(void) {
             int status=refresh();
             if (status) return status;
             network_refresh();
+            for (int i=0;i<live.count;i++) {
+                ClassicDevice *d=&live.devices[i];
+                ExitSelection grant;
+                if (!d->shared || !exit_client_grant(d->slot,&grant)) continue;
+                memcpy(d->share,grant.share,sizeof(d->share));
+                d->version=grant.version; d->until=grant.until;
+            }
+            sync_lock();
+            nets_sync(&live,&netNow,selfId);
             live.refreshing=0;
             last=at=GetTickCount();
             for (int i=0;i<published.count;i++) {
@@ -605,7 +662,7 @@ static int loop(void) {
             last_status=at;
         }
         unsigned char p[2049];
-        int n=wire_read(p,live.adapter || live.providing?2:live.udpPort?8:25);
+        int n=wire_read(p,live.adapter || live.providing || lan_sharing() || provider_serving()?2:live.udpPort?8:25);
         if (n<0) return HS_ERROR_NETWORK;
         if (!n) continue;
         if (n>=5 && !memcmp(p,"HDP1",4)) control(p,n);
@@ -633,6 +690,7 @@ static int retry_wait(void) {
 /* Reuse the authenticated session, never the password or an old ticket. */
 static int connected_session(void) {
     if (!store_installation(identity,installation) || !store_keys(identity,&keys)) return HS_ERROR_SETUP;
+    if (!lock_begin(identity)) { live.lockDamaged=1; return HS_ERROR_LOCK; }
     live.loginDays=14;
     // Only this login can retry, and handshake pins the device ID and slot.
     NetworkResume resume={0};
@@ -649,10 +707,13 @@ static int connected_session(void) {
                 MultiByteToWideChar(CP_UTF8,0,owner_name,-1,live.account,129);
                 live.adapterAlways=!borrowed && prefs_adapter(identity);
                 direct_open(live.self,live.directMode!=HS_DIRECT_OFF,server,lan);
+                nets_begin(live.self);
+                lock(); netNow=netWanted; netChanged=1; unlock();
                 network_begin(&live,selfId,server,&resume);
                 status=loop();
             }
         }
+        nets_end();
         network_end(&resume);
         if(live.adapterError==TAP_CLEANUP)status=HS_ERROR_NETCARD;
         transfer_offline();
@@ -674,6 +735,7 @@ static int connected_session(void) {
             SecureZeroMemory(&resume.selected,sizeof(resume.selected));
         networkRequest.pending=mapping.pending=request=check_update=requestedDays=0;
         reloadRequested=0;
+        free(lockRequest); lockRequest=NULL;
         SecureZeroMemory(&favoriteRequest,sizeof(favoriteRequest));
         published.state=(!classic_cancelled() && status==HS_ERROR_NETWORK && retryDelay)?HS_RETRY:HS_STOPPING;
         unlock();
@@ -730,6 +792,7 @@ static unsigned __stdcall run(void *ignored) {
     SecureZeroMemory(selfId,sizeof(selfId));
     SecureZeroMemory(installation,sizeof(installation));
     SecureZeroMemory(&keys,sizeof(keys));
+    lock_end();
     SecureZeroMemory(access_list,sizeof(access_list));
     int saveError=live.adapterSaveError;
     memset(&live,0,sizeof(live));
@@ -850,7 +913,7 @@ int classic_probe(int peer,int count,int how) {
     lock();
     const ClassicDevice *d=lookup(&published,peer);
     int ok=published.state==HS_ON && !request && !published.pingActive && d && d->online &&
-        !d->shared==!how && peer!=published.self && (count==1 || count==0 || count==10 || count==30 || count==100);
+        !d->shared==!how && peer!=published.self && count>=0;
     if (ok) {
         request=peer; requestedCount=count; requestedMode=how;
         memcpy(requestedId,d->id,sizeof(requestedId));
@@ -859,6 +922,24 @@ int classic_probe(int peer,int count,int how) {
     }
     unlock();
     return ok;
+}
+void classic_set_net(const ClassicNet *set) {
+    lock(); netWanted=*set; netChanged=1; unlock();
+}
+int classic_lock(const char *text) {
+    char *copy=_strdup(text);
+    lock();
+    int ok=copy && published.state==HS_ON && !lockRequest;
+    if (ok) { lockRequest=copy; free(lockAnswer); lockAnswer=NULL; }
+    unlock();
+    if (!ok) free(copy);
+    return ok;
+}
+char *classic_lock_answer(void) {
+    lock();
+    char *text=lockAnswer; lockAnswer=NULL;
+    unlock();
+    return text;
 }
 int classic_ping_series(int peer,int count) { return classic_probe(peer,count,PING_OWN); }
 int classic_ping(int peer) { return classic_ping_series(peer,1); }
@@ -945,7 +1026,8 @@ int classic_selftest(void) {
     memset(&live,0,sizeof(live));
     if (!ok || !network_selftest() || !game_selftest() || !transfer_selftest() || !release_selftest()) {WSACleanup();return 0;}
     if (!wire_selftest()) {WSACleanup();return 0;}
-    ok=wire_init() && password_selftest() && direct_selftest() && secure_selftest() && store_selftest();
+    ok=wire_init() && password_selftest() && direct_selftest() && secure_selftest() && store_selftest() &&
+        sign_selftest() && lock_selftest() && lan_selftest() && hosts_selftest() && nets_selftest();
     wire_free();
     WSACleanup();
     return ok;

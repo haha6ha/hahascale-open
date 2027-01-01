@@ -12,7 +12,7 @@ typedef unsigned char Octet;
 static const Octet remote[4]={192,0,2,9};
 static struct {
     DWORD clock;
-    int error,immediate,ready,refuse,self,sendError,readError,randomFail;
+    int door,error,immediate,ready,refuse,self,sendError,readError,randomFail;
     int opens,closes,ended,connected,readyChecks,nonblocking;
     int eof,up,down,offset,budget;
     unsigned char outgoing[65536],incoming[4096],active[128];
@@ -43,7 +43,8 @@ static int mock_connect(SOCKET s,const struct sockaddr *p,int n) {
     const struct sockaddr_in *dest=(const struct sockaddr_in *)p;
     const Octet *port=(const Octet *)&dest->sin_port;
     assert(sim.active[s] && sim.nonblocking==sim.opens && dest->sin_family==AF_INET);
-    assert(n==sizeof(*dest) && !memcmp(&dest->sin_addr,remote,4) && port[0]==1 && port[1]==187);
+    if (sim.door) assert(dest->sin_addr.s_addr==0x0100007f && port[0]*256+port[1]==5555);
+    else assert(n==sizeof(*dest) && !memcmp(&dest->sin_addr,remote,4) && port[0]==1 && port[1]==187);
     ++sim.connected;
     if (sim.immediate) return 0;
     sim.error=WSAEWOULDBLOCK;
@@ -65,6 +66,7 @@ static int mock_local(SOCKET s,struct sockaddr *addr,int *n) {
     struct sockaddr_in *local=(struct sockaddr_in *)addr;
     assert(sim.active[s] && *n==sizeof(*local));
     local->sin_family=AF_INET;
+    local->sin_port=0x3412;
     if (sim.self) memcpy(&local->sin_addr,remote,4);
     else local->sin_addr.s_addr=0x0100007f;
     return 0;
@@ -101,6 +103,16 @@ int classic_random(Octet *buf,int n) {
 int provider_public(const Octet *addr) {
     return !memcmp(addr,remote,4);
 }
+int provider_private(const Octet *addr) { (void)addr; return 0; }
+int provider_open(const Octet *addr) { return provider_public(addr); }
+static Octet doorReply[1280];
+static int doorReplies;
+void classic_send(const unsigned char *ip,int len) { assert(len>=40 && len<=1280); memcpy(doorReply,ip,(size_t)len); doorReplies++; }
+static int mock_bind(SOCKET s,const struct sockaddr *p,int n) {
+    const struct sockaddr_in *at=(const struct sockaddr_in *)p;
+    assert(sim.active[s] && n==sizeof(*at) && at->sin_addr.s_addr==0x0100007f && !at->sin_port);
+    return 0;
+}
 static unsigned independent_sum(const Octet *p,int length,unsigned seed) {
     for (int i=0;i<length;i++) seed+=(unsigned)p[i]<<((i&1)?0:8);
     while (seed>>16) seed=(seed&65535)+(seed>>16);
@@ -133,11 +145,19 @@ void provider_reply(int slot,const Octet *ip,int len) {
 #define send mock_send
 #define recv mock_recv
 #define shutdown mock_shutdown
+#define bind mock_bind
+#undef htons
+#undef ntohs
+#undef htonl
+#define htons(x) _byteswap_ushort(x)
+#define ntohs(x) _byteswap_ushort(x)
+#define htonl(x) _byteswap_ulong(x)
 #define closesocket mock_close
 #define WSAGetLastError() (sim.error)
 #define GetTickCount() (sim.clock)
 #include "../provider_tcp.c"
 
+static void provider_tcp_close(void) { for (int i=0;i<MAX_FLOWS;i++) stop(&flows[i]); }
 static void init(void) {
     provider_tcp_close();
     assert(sim.opens==sim.closes && head==tail);
@@ -315,9 +335,28 @@ static void limits(void) {
     input(1,1,100,ACK,0,NULL,0);assert(number(take(1,RST)+24)==100);
     assert(sim.opens==65);
 }
+/* A port of this computer, which only the other device of the packet can reach. */
+static void door(void) {
+    static const unsigned short ports[]={80};
+    Byte p[MTU];
+    int slot,port;
+    init();sim.door=1;
+    int n=build(p,7,1,0,SYN,512,NULL,0);
+    put(p+16,0x0acb);put(p+18,5);put(p+22,80);seal(p,n);
+    assert(!provider_door(p) && !provider_tcp_send(7,p,n) && !provider_door_send(7,p,n));
+    provider_doors(5,ports,1,5555);
+    assert(provider_door(p) && provider_serving() && !provider_tcp_send(7,p,n) && !provider_door_send(8,p,n));
+    assert(provider_door_send(7,p,n) && doorReplies==1 && doorReply[33]==(SYN|ACK) && word(doorReply+20)==80);
+    assert(provider_who(0x1234,&slot,&port) && slot==7 && port==80 && !provider_who(0x1235,&slot,&port));
+    provider_tcp_sweep(0);provider_tcp_sweep(1);assert(!sim.closes);
+    put(p+22,81);seal(p,n);assert(!provider_door(p) && !provider_door_send(7,p,n));
+    provider_doors(5,ports,0,5555);
+    assert(sim.closes==1 && doorReply[33]==(RST|ACK) && !provider_who(0x1234,&slot,&port) && !provider_serving());
+    provider_doors(0,ports,0,0);
+}
 int main(void) {
     assert(provider_tcp_selftest());
-    streams();windows();timers();limits();init();
+    streams();windows();timers();limits();door();init();
     puts("Provider TCP offline fixtures passed: handshake, checksums, loss, wrap, windows, close and limits.");
     return 0;
 }

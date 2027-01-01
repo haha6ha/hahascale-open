@@ -13,9 +13,11 @@
 #ifndef TEST_NAME /* the test runs beside an installed one */
 #define NAME L"hahascale"
 #define KEY L"hahascale-compat"
+#define PATH_KEY L"Environment"
 #else
 #define NAME TEXT(TEST_NAME)
 #define KEY TEXT(TEST_NAME)
+#define PATH_KEY L"Software\\" NAME
 #endif
 #define UNUSED __attribute__((unused))
 #define UNINSTALL_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" KEY
@@ -24,6 +26,7 @@
 #define NET_KEY L"SYSTEM\\CurrentControlSet\\Control\\Network\\{4D36E972-E325-11CE-BFC1-08002BE10318}"
 #define EXE L"hahascale.exe"
 #define REMOVER L"Uninstall.exe"
+#define CLI L"cli" /* the folder of the command */
 #define FRESH L".haha-new"
 #define OLD L".haha-old"
 #define DRIVER_5 L"Drivers\\tap-windows-9.9.2_3.exe" /* XP and Server 2003 */
@@ -35,7 +38,7 @@ typedef enum { INSTALL, UPDATE, REPAIR, UNINSTALL, DOWNGRADE } Action;
 typedef enum { FINE, LOCATION, RUNNING, NEWER, CHANGED, DESKTOP_LINK, START_LINK, FOLDER, IO } Fault;
 typedef int Version[4]; /* 2.2.0-r1 */
 typedef struct { int known; Version version; WCHAR root[MAX_PATH]; } Entry;
-typedef struct { int kept,launch_failed,restarted,no_adapter; Fault fault; DWORD error; } Outcome;
+typedef struct { int kept,launch_failed,restarted,no_adapter,path; /* path: 1 added, -1 not changed */ Fault fault; DWORD error; } Outcome;
 
 static Entry was;               /* what the window was opened for */
 static WCHAR root[MAX_PATH];    /* where this package goes */
@@ -244,6 +247,58 @@ static void autostart(const WCHAR *from,const WCHAR *to) {
         text_value(key,L"hahascale",next);
     } else RegDeleteValueW(key,L"hahascale");
     RegCloseKey(key);
+}
+
+/* ---- PATH of this user ---- */
+
+enum { PATH_MAX_TEXT=32767 };
+static int path_is(const WCHAR *at,int n,const WCHAR *folder) {
+    while (n && (*at==' ' || *at=='"')) { at++; n--; }
+    while (n && (at[n-1]==' ' || at[n-1]=='"' || at[n-1]=='\\')) n--;
+    return n==lstrlenW(folder) && CompareStringW(LOCALE_INVARIANT,NORM_IGNORECASE,at,n,folder,n)==CSTR_EQUAL;
+}
+/* Takes the command of these installations off PATH and adds the one of add.
+ * Everything else in the value stays as it is. With look it only says whether one is there. */
+static int set_path(const WCHAR *first,const WCHAR *second,const WCHAR *add,int look) {
+    WCHAR old[2][LONG_PATH]={{0}},to[LONG_PATH]={0};
+    HKEY key;
+    DWORD type=REG_EXPAND_SZ,size=PATH_MAX_TEXT*sizeof(WCHAR);
+    DWORD_PTR r;
+    int n=0,any=0,found=0,ok=0;
+    if (first) join(old[0],first,CLI);
+    if (second) join(old[1],second,CLI);
+    if (add) join(to,add,CLI);
+    WCHAR *now=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,(PATH_MAX_TEXT+1)*2*sizeof(WCHAR)),*next=now+PATH_MAX_TEXT+1;
+    if (!now) return 0;
+    if (wcschr(to,';') || RegCreateKeyExW(HKEY_CURRENT_USER,PATH_KEY,0,NULL,0,KEY_QUERY_VALUE|(look?0:KEY_SET_VALUE),NULL,&key,NULL)) goto end;
+    LONG e=RegQueryValueExW(key,L"Path",NULL,&type,(BYTE*)now,&size);
+    if (e==ERROR_FILE_NOT_FOUND) { type=REG_EXPAND_SZ; *now=0; }
+    else if (e || (type!=REG_SZ && type!=REG_EXPAND_SZ)) goto close;
+    for (const WCHAR *p=now;;) {
+        const WCHAR *stop=wcschr(p,';');
+        int part=stop?(int)(stop-p):lstrlenW(p);
+        if ((*old[0] && path_is(p,part,old[0])) || (*old[1] && path_is(p,part,old[1]))) found=1;
+        else {
+            if (any) next[n++]=';';
+            any=1;
+            memcpy(next+n,p,part*sizeof(WCHAR)); n+=part;
+        }
+        if (!stop) break;
+        p=stop+1;
+    }
+    if (look) { ok=found; goto close; }
+    if (*to) {
+        if (n+lstrlenW(to)+1>=PATH_MAX_TEXT) goto close;
+        if (n && next[n-1]!=';') next[n++]=';';
+        lstrcpyW(next+n,to);
+    }
+    ok=!lstrcmpW(now,next) || !RegSetValueExW(key,L"Path",0,type,(BYTE*)next,(lstrlenW(next)+1)*sizeof(WCHAR));
+    if (ok && lstrcmpW(now,next)) SendMessageTimeoutW(HWND_BROADCAST,WM_SETTINGCHANGE,0,(LPARAM)L"Environment",SMTO_ABORTIFHUNG,1000,&r);
+close:
+    RegCloseKey(key);
+end:
+    HeapFree(GetProcessHeap(),0,now);
+    return ok;
 }
 
 /* ---- shortcuts ---- */
@@ -477,13 +532,14 @@ static Outcome uninstall(void) {
     remove_link(CSIDL_PROGRAMS,was.root);
     remove_link(CSIDL_DESKTOPDIRECTORY,was.root);
     autostart(was.root,NULL);
+    set_path(was.root,NULL,NULL,0); /* a folder left there does no harm */
     RegDeleteKeyW(HKEY_CURRENT_USER,UNINSTALL_KEY);
     progress(100);
     return o;
 }
 /* Files are written beside the old ones first and swapped at the end, so that a
  * failure leaves the installation as it was. */
-static Outcome install(Action action,int desktop,int driver) {
+static Outcome install(Action action,int desktop,int driver,int command) {
     Outcome o={0};
     WCHAR name[MAX_PATH],path[LONG_PATH],fresh[LONG_PATH],old[LONG_PATH],to[MAX_PATH],parent[MAX_PATH];
     Version v;
@@ -566,6 +622,10 @@ static Outcome install(Action action,int desktop,int driver) {
         if (!erase(old)) o.kept=1;
     }
     if (from) FreeLibrary(from);
+    join(path,to,CLI L"\\" EXE);
+    command=command && exists(path);
+    int set=set_path(was.known?was.root:NULL,to,command?to:NULL,0);
+    o.path=set?command:-1;
     if (driver) o.no_adapter=!install_adapter();
     progress(93);
     if (action!=INSTALL) {
@@ -615,15 +675,16 @@ undo:
 #define BORDER RGB(222,208,237)
 #define CARD RGB(247,245,252)
 /* The control numbers. 1 and 2 are what Enter and Escape press. */
-enum { ACCEPT=1, CANCEL, LANGUAGE, PLACE, OLDER, REMOVE, DESKTOP, TERMS, ADAPTER };
+enum { ACCEPT=1, CANCEL, LANGUAGE, PLACE, OLDER, REMOVE, DESKTOP, TERMS, ADAPTER, COMMAND };
 /* Left, top, width and height at 96 dots per inch. */
 static const int buttons[][5]={
-    {DESKTOP,33,226,495,31},{ADAPTER,33,254,495,31},{PLACE,422,172,106,36},{OLDER,32,318,182,42},
+    {DESKTOP,33,226,495,31},{ADAPTER,33,254,495,31},{COMMAND,33,254,495,31},{PLACE,422,172,106,36},{OLDER,32,318,182,42},
     {REMOVE,222,318,146,42},{ACCEPT,382,318,146,42},{LANGUAGE,432,30,96,32},{TERMS,26,366,508,26}};
-#define BUTTONS 8
+#define BUTTONS 9
 
-static struct { Action plan,action; int busy,percent,done,chinese,desktop,driver; Outcome out; } ui;
-static int extra;               /* room for the adapter line */
+static struct { Action plan,action; int busy,percent,done,chinese,desktop,driver,command,update; Outcome out; } ui; /* update: started by the app, where the user has agreed */
+static int extra;               /* room for the lines of the command and the adapter */
+static int driver_line;           /* the adapter line is there */
 static int dpi=96;
 static const WCHAR *latin,*han;
 static int system_han;          /* message boxes can show Chinese */
@@ -706,7 +767,7 @@ static int visible(int id) {
     case PLACE: case TERMS: return idle() && (ui.plan==INSTALL || ui.plan==UPDATE);
     case OLDER: return idle() && ui.plan==REPAIR && newer();
     case REMOVE: return idle() && (ui.plan==UPDATE || ui.plan==REPAIR);
-    case ADAPTER: return idle() && extra;
+    case ADAPTER: return idle() && driver_line;
     default: return idle() && ui.plan!=UNINSTALL;
     }
 }
@@ -718,6 +779,7 @@ static const WCHAR *label(int id) {
     case OLDER: return action_name(DOWNGRADE,0);
     case REMOVE: return action_name(UNINSTALL,0);
     case TERMS: return l(L"安装或更新即表示同意用户协议和隐私政策（点此查看）",L"By installing you accept the terms and privacy policy (view)");
+    case COMMAND: return l(L"添加到 PATH，可在 cmd 和 PowerShell 中使用 hahascale 命令",L"Add hahascale to PATH, for cmd and PowerShell");
     case ADAPTER: return l(L"安装虚拟网卡驱动（需要管理员）",L"Install the adapter driver (administrator)");
     default: return l(L"创建或更新 hahascale 桌面快捷方式",L"Create or update the hahascale desktop shortcut");
     }
@@ -753,6 +815,8 @@ static void note(WCHAR out[400]) {
             ui.out.restarted?l(L"hahascale 已重新启动。",L"hahascale has restarted."):
             l(L"请从开始菜单打开 hahascale。",L"Open hahascale from the Start menu.");
         lstrcpyW(out,s);
+        if (ui.out.path>0) lstrcatW(out,l(L"新打开的命令行窗口可以使用 hahascale 命令。",L" The hahascale command works in new command prompts."));
+        if (ui.out.path<0) lstrcatW(out,l(L"未能更改 PATH，请在 Windows 的环境变量设置中手动更改。",L" PATH could not be changed. Change it in the environment variables of Windows."));
         if (ui.out.kept) { lstrcatW(out,L"\n"); lstrcatW(out,l(L"保留了原安装目录中的部分文件。",L"Some files from the previous installation were kept.")); }
         return;
     } else if (ui.action==INSTALL) s=l(L"安装完成后，请从开始菜单打开 hahascale。",L"After installation, open hahascale from the Start menu.");
@@ -808,6 +872,7 @@ static void refresh(void) {
         const int *a=buttons[i];
         HWND b=GetDlgItem(window,a[0]);
         RECT r=rect(a[1],a[2],a[3],a[4]);
+        if (a[0]==ADAPTER) OffsetRect(&r,0,px(28));
         SendMessageW(b,WM_SETFONT,(WPARAM)next,0);
         SetWindowTextW(b,label(a[0]));
         EnableWindow(b,!ui.busy);
@@ -875,24 +940,25 @@ static void place(void) {
 static DWORD WINAPI work(void *p UNUSED) {
     static Outcome o;
     CoInitialize(NULL);
-    o=ui.action==UNINSTALL?uninstall():install(ui.action,ui.desktop,ui.driver);
+    o=ui.action==UNINSTALL?uninstall():install(ui.action,ui.desktop,ui.driver,ui.command);
     CoUninitialize();
     PostMessageW(window,WM_DONE,0,(LPARAM)&o);
     return 0;
 }
-static void apply(Action a) {
+static void apply(Action a,int ask) {
     WCHAR s[500],now[60];
     name_version(now,was.version);
-    if (a==DOWNGRADE) {
+    if (ask && a==DOWNGRADE) {
         wsprintfW(s,box(L"确认从 hahascale %s 换回 %s？\n将保留个人设置，重启应用时连接会短暂中断。旧版可能缺少部分功能。",
             L"Replace hahascale %s with %s?\nThe app will restart and briefly disconnect. Settings are kept. Some features may be unavailable."),now,TEXT(VERSION));
         if (tell(MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2,L"hahascale",s)!=IDYES) return;
-    } else if (a==UNINSTALL) {
+    } else if (ask && a==UNINSTALL) {
         wsprintfW(s,box(L"确认解除安装 hahascale %s？\n这将关闭应用并断开网络连接。个人设置和账户数据会保留。",
             L"Uninstall hahascale %s?\nThis closes the app and disconnects the network. Your personal settings and account data will be kept."),now);
         if (tell(MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2,L"hahascale",s)!=IDYES) return;
     }
     ui.desktop=IsDlgButtonChecked(window,DESKTOP)==BST_CHECKED;
+    ui.command=IsDlgButtonChecked(window,COMMAND)==BST_CHECKED;
     ui.driver=visible(ADAPTER) && IsDlgButtonChecked(window,ADAPTER)==BST_CHECKED;
     ui.action=a; ui.busy=1; ui.percent=0;
     refresh();
@@ -912,13 +978,14 @@ static void finished(Outcome o) {
     else if (o.no_adapter) tell(MB_ICONWARNING,L"hahascale",box(
         L"已安装，但虚拟网卡未就绪。可再次打开安装包选择「修复」重试，或在「网络连接」把一张闲置的 TAP-Windows Adapter V9 重命名为小写 hahascale。应用内功能不受影响。",
         L"Installed, but the adapter is not ready. Open this installer again and choose Repair, or rename an unused TAP-Windows Adapter V9 to hahascale in lowercase in Network Connections. In-app features work without it."));
+    else if (ui.update && o.restarted) DestroyWindow(window);
 }
 static void command(int id) {
     if (ui.busy) return;
     if (id==CANCEL || (id==ACCEPT && ui.done)) DestroyWindow(window);
-    else if (id==ACCEPT) apply(ui.plan);
-    else if (id==OLDER) apply(DOWNGRADE);
-    else if (id==REMOVE) apply(UNINSTALL);
+    else if (id==ACCEPT) apply(ui.plan,1);
+    else if (id==OLDER) apply(DOWNGRADE,1);
+    else if (id==REMOVE) apply(UNINSTALL,1);
     else if (id==PLACE) place();
     else if (id==LANGUAGE) { ui.chinese=!ui.chinese; refresh(); }
     else if (id==TERMS && (INT_PTR)ShellExecuteW(NULL,NULL,L"https://haha2.cc.cd/terms.html",NULL,NULL,SW_SHOWNORMAL)<=32)
@@ -932,7 +999,7 @@ static LRESULT CALLBACK message(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
     case DM_GETDEFID: {
         /* Enter presses the button that has the keyboard. */
         int id=GetDlgCtrlID(GetFocus());
-        return MAKELONG(id>0 && id!=DESKTOP && id!=ADAPTER?id:ACCEPT,DC_HASDEFID);
+        return MAKELONG(id>0 && id!=DESKTOP && id!=ADAPTER && id!=COMMAND?id:ACCEPT,DC_HASDEFID);
     }
     case WM_PROGRESS: ui.percent=(int)wp; InvalidateRect(w,NULL,FALSE); return 0;
     case WM_DONE: finished(*(Outcome*)lp); return 0;
@@ -1000,13 +1067,16 @@ int WINAPI wWinMain(HINSTANCE module,HINSTANCE before UNUSED,WCHAR *line,int sho
         *wcsrchr(name,'\\')=0;
         if (!was.known || lstrcmpiW(name,was.root)) { show_fault(L"hahascale",FOLDER,0); return 1; }
         ui.plan=UNINSTALL;
-    } else ui.plan=!was.known?INSTALL:compare(was.version,own)<0?UPDATE:REPAIR;
+    } else {
+        ui.plan=!was.known?INSTALL:compare(was.version,own)<0?UPDATE:REPAIR;
+        ui.update=!lstrcmpW(line,L"--update");
+    }
     ui.action=ui.plan;
     if (was.known) lstrcpyW(root,was.root);
     choose_fonts();
     for (int i=0;item(NULL,i,name);i++) if (resource(NULL,100+i,&size)) megabytes+=size/1048576.;
-    int driver=ui.plan!=UNINSTALL && driver_for(&adapter,&size) && (vista() || IsUserAnAdmin()) && !adapter_ready();
-    extra=driver?28:0;
+    driver_line=ui.plan!=UNINSTALL && driver_for(&adapter,&size) && (vista() || IsUserAnAdmin()) && !adapter_ready();
+    extra=ui.plan==UNINSTALL?0:driver_line?56:28;
     HDC dc=GetDC(NULL);
     dpi=GetDeviceCaps(dc,LOGPIXELSX);
     ReleaseDC(NULL,dc);
@@ -1029,15 +1099,18 @@ int WINAPI wWinMain(HINSTANCE module,HINSTANCE before UNUSED,WCHAR *line,int sho
     if (!window) return 1;
     for (int i=0;i<BUTTONS;i++) {
         int id=buttons[i][0];
-        CreateWindowExW(0,L"BUTTON",NULL,WS_CHILD|WS_TABSTOP|(id==DESKTOP || id==ADAPTER?BS_AUTOCHECKBOX:BS_OWNERDRAW),
+        CreateWindowExW(0,L"BUTTON",NULL,WS_CHILD|WS_TABSTOP|(id==DESKTOP || id==ADAPTER || id==COMMAND?BS_AUTOCHECKBOX:BS_OWNERDRAW),
             0,0,0,0,window,(HMENU)(INT_PTR)id,module,NULL);
     }
     CheckDlgButton(window,DESKTOP,ui.plan==INSTALL || own_link(CSIDL_DESKTOPDIRECTORY,was.root)==1?BST_CHECKED:BST_UNCHECKED);
-    CheckDlgButton(window,ADAPTER,BST_CHECKED);
+    CheckDlgButton(window,COMMAND,was.known && set_path(was.root,NULL,NULL,1)?BST_CHECKED:BST_UNCHECKED);
+    /* An update asks for no administrator. */
+    CheckDlgButton(window,ADAPTER,ui.update?BST_UNCHECKED:BST_CHECKED);
     refresh();
     ShowWindow(window,SW_SHOWNORMAL);
     /* Removing is never one accidental Enter away. */
     SetFocus(GetDlgItem(window,ui.plan==UNINSTALL?LANGUAGE:ACCEPT));
+    if (ui.update) apply(newer()?DOWNGRADE:ui.plan,0);
     MSG m;
     while (GetMessageW(&m,NULL,0,0)>0) if (!IsDialogMessageW(window,&m)) { TranslateMessage(&m); DispatchMessageW(&m); }
     leave();

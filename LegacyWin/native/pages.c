@@ -6,6 +6,7 @@
 #include <string.h>
 #include "app.h"
 #include "core.h"
+#include "console.h"
 
 static char *trimmed(const char *s) {
     char *t=fmt("%s",s),*end;
@@ -220,7 +221,7 @@ static void start_ping(void) {
     A.ping.id++;
     say("");
     A.ping.running=1;
-    core_ping(A.ping.ip,A.ping.shared,A.ping.count,A.ping.id);
+    core_ping(A.ping.ip,A.ping.shared?&A.ping.share:NULL,A.ping.count,A.ping.id);
 }
 static void show_ping(const Device *d) {
     lstrcpynA(A.ping.name,d->name,sizeof(A.ping.name));
@@ -256,6 +257,7 @@ void check_ping(void) {
     say(L("当前不可 Ping，设备上线后可重新测试。","Ping is unavailable. Try again when the device is online."));
 }
 void ping_update(unsigned id,Ping p) {
+    if (console_pinged(id,&p)) return;
     if (!page_is("ping") || id!=A.ping.id || !A.ping.running || p.received>p.count) return;
     if (A.ping.shared && p.count>0) A.ping.path=p.direct;
     if (p.count>0 && (!A.ping.recentCount || A.ping.recent[A.ping.recentCount-1].n!=p.count)) {

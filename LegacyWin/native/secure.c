@@ -17,7 +17,8 @@ typedef struct {
     int slot;
     Byte id[12],key[32];
     Wg *tunnel;
-    int all,ping,exit,port_count;
+    int all,ping,exit,port_count,grant_size;
+    Byte *grant;      /* for a later lock */
     Byte *ports;      /* protocol, port */
     Way *ways;
     int way_count,way_room;
@@ -31,8 +32,10 @@ struct Secure {
     int link_count;
     Known *known;
     int known_count;
-    Refused refused[PEERS];
-    int refused_count;
+    Refused refused[PEERS],unsigned_[PEERS];
+    int refused_count,unsigned_count;
+    Byte *signed_; /* id, key */
+    int signed_count;
     uint32_t index;
     uint64_t next;
 };
@@ -43,7 +46,7 @@ static int find_link(const Secure *s,int slot) {
 }
 static void free_link(Link *l) {
     wg_free(l->tunnel);
-    free(l->ports); free(l->ways);
+    free(l->ports); free(l->ways); free(l->grant);
     SecureZeroMemory(l,sizeof(*l));
     free(l);
 }
@@ -53,15 +56,32 @@ static void remove_link(Secure *s,int slot) {
     free_link(s->links[i]);
     s->links[i]=s->links[--s->link_count];
 }
-static int find_refused(const Secure *s,int slot) {
-    for (int i=0;i<s->refused_count;i++) if (s->refused[i].slot==slot) return i;
+static int find_row(const Refused *rows,int count,int slot) {
+    for (int i=0;i<count;i++) if (rows[i].slot==slot) return i;
     return -1;
 }
-static void remove_refused(Secure *s,int slot) {
-    int i=find_refused(s,slot);
+static void remove_row(Refused *rows,int *count,int slot) {
+    int i=find_row(rows,*count,slot);
     if (i<0) return;
-    free(s->refused[i].grant);
-    s->refused[i]=s->refused[--s->refused_count];
+    free(rows[i].grant);
+    rows[i]=rows[--*count];
+}
+static void add_row(Refused *rows,int *count,int slot,const Byte *p,int n) {
+    remove_row(rows,count,slot);
+    Byte *copy=*count<PEERS?malloc(n):NULL;
+    if (!copy) return;
+    memcpy(copy,p,n);
+    rows[(*count)++]=(Refused){slot,n,copy};
+}
+static int find_refused(const Secure *s,int slot) { return find_row(s->refused,s->refused_count,slot); }
+static void remove_refused(Secure *s,int slot) {
+    remove_row(s->refused,&s->refused_count,slot);
+    remove_row(s->unsigned_,&s->unsigned_count,slot);
+}
+static int is_signed(const Secure *s,const Byte *id,const Byte *key) {
+    if (s->signed_count<0) return 1;
+    for (int i=0;i<s->signed_count;i++) if (!memcmp(s->signed_+44*i,id,12) && !memcmp(s->signed_+44*i+12,key,32)) return 1;
+    return 0;
 }
 static int find_known(const Secure *s,const Byte *id) {
     for (int i=0;i<s->known_count;i++) if (!memcmp(s->known[i].id,id,12)) return i;
@@ -71,7 +91,7 @@ static int find_known(const Secure *s,const Byte *id) {
 Secure *secure_new(int local,const Byte secret[32]) {
     Secure *s=calloc(1,sizeof(*s));
     if (!s) return NULL;
-    s->local=local;
+    s->local=local; s->signed_count=-1;
     memcpy(s->secret,secret,32);
     s->known=calloc(KNOWN,sizeof(*s->known));
     if (!s->known || !wg_public(s->own,secret)) { secure_free(s); return NULL; }
@@ -81,7 +101,8 @@ void secure_free(Secure *s) {
     if (!s) return;
     while (s->link_count) free_link(s->links[--s->link_count]);
     while (s->refused_count) free(s->refused[--s->refused_count].grant);
-    free(s->known);
+    while (s->unsigned_count) free(s->unsigned_[--s->unsigned_count].grant);
+    free(s->known); free(s->signed_);
     SecureZeroMemory(s,sizeof(*s));
     free(s);
 }
@@ -101,11 +122,12 @@ int secure_learned(Secure *s,Byte id[12],Byte key[32]) {
 }
 /* A repeated grant for the same device and key only replaces its rules. */
 static int set_rules(Link *l,const Byte *p) {
-    int count=word(p+56);
-    Byte *ports=malloc(count?3*count:1);
-    if (!ports) return 0;
-    memcpy(ports,p+GRANT_HEAD,3*count);
-    free(l->ports);
+    int count=word(p+56),size=GRANT_HEAD+3*count;
+    Byte *ports=malloc(count?3*count:1),*grant=malloc(size);
+    if (!ports || !grant) { free(ports); free(grant); return 0; }
+    memcpy(ports,p+GRANT_HEAD,3*count); memcpy(grant,p,size);
+    free(l->ports); free(l->grant);
+    l->grant=grant; l->grant_size=size;
     l->ports=ports; l->port_count=count;
     l->all=p[55]&1; l->ping=p[55]&2; l->exit=p[55]&4;
     return 1;
@@ -122,13 +144,15 @@ void secure_control(Secure *s,const Byte *p,int n,uint64_t now) {
         valid=(port[0]==6 || port[0]==17) && word(port+1) && !(port[0]==17 && word(port+1)==PORT);
     }
     if (!valid) { remove_link(s,slot); return; }
+    if (!is_signed(s,id,key)) {
+        remove_link(s,slot); remove_refused(s,slot);
+        add_row(s->unsigned_,&s->unsigned_count,slot,p,n);
+        return;
+    }
     int k=find_known(s,id);
     if (k>=0 && memcmp(s->known[k].key,key,32)) {
         remove_link(s,slot); remove_refused(s,slot);
-        Byte *copy=s->refused_count<PEERS?malloc(n):NULL;
-        if (!copy) return;
-        memcpy(copy,p,n);
-        s->refused[s->refused_count++]=(Refused){slot,n,copy};
+        add_row(s->refused,&s->refused_count,slot,p,n);
         return;
     }
     remove_refused(s,slot);
@@ -155,6 +179,27 @@ void secure_control(Secure *s,const Byte *p,int n,uint64_t now) {
 }
 int secure_ready(const Secure *s,int slot) { return find_link(s,slot)>=0; }
 int secure_refused(const Secure *s,int slot) { return find_refused(s,slot)>=0; }
+int secure_unsigned(const Secure *s,int slot) { return find_row(s->unsigned_,s->unsigned_count,slot)>=0; }
+int secure_lock(Secure *s,const Byte *devices,int count,uint64_t now) {
+    Byte *copy=count>0?malloc(44*count):NULL;
+    int kept=count<=0 || copy;
+    if (copy) memcpy(copy,devices,44*count);
+    free(s->signed_);
+    s->signed_=copy; s->signed_count=kept?count:0;
+    /* Every grant is looked at again, whether it passed before or not. */
+    int total=s->link_count+s->unsigned_count+s->refused_count,at=0;
+    Refused *all=calloc(total?total:1,sizeof(*all));
+    if (!all) {
+        while (s->link_count) remove_link(s,s->links[0]->slot);
+        return 0;
+    }
+    for (int i=0;i<s->link_count;i++) add_row(all,&at,s->links[i]->slot,s->links[i]->grant,s->links[i]->grant_size);
+    for (int i=0;i<s->refused_count;i++) add_row(all,&at,s->refused[i].slot,s->refused[i].grant,s->refused[i].n);
+    while (s->unsigned_count) all[at++]=s->unsigned_[--s->unsigned_count];
+    for (int i=0;i<at;i++) { secure_control(s,all[i].grant,all[i].n,now); free(all[i].grant); }
+    free(all);
+    return kept;
+}
 void secure_trust(Secure *s,int slot,uint64_t now) {
     int i=find_refused(s,slot);
     if (i<0) return;
@@ -381,6 +426,12 @@ int secure_selftest(void) {
     if (secure_ready(one,7) || !secure_refused(one,7) || secure_learned(one,known,key)) goto done;
     secure_trust(one,7,1000);
     ok=secure_ready(one,7) && !secure_refused(one,7) && secure_learned(one,known,key);
+    Byte pass[44]={0};
+    ok=ok && secure_lock(one,pass,1,1000) && !secure_ready(one,7) && secure_unsigned(one,7);   /* another one is signed */
+    memset(pass,2,12); memset(pass+12,3,32);
+    ok=ok && secure_lock(one,pass,1,1000) && secure_ready(one,7) && !secure_unsigned(one,7);
+    pass[12]=4;
+    ok=ok && secure_lock(one,pass,1,1000) && !secure_ready(one,7) && secure_lock(one,NULL,-1,1000) && secure_ready(one,7);
     memcpy(p,"HDP1\x1f\0\7",7);
     secure_control(one,p,7,1000);
     ok=ok && !secure_ready(one,7);

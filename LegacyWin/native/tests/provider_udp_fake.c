@@ -32,7 +32,14 @@ int provider_tcp_send(int slot,const Octet *p,int n) {
     assert(slot>0 && p[9]==6 && n>=40);fake.tcpSend++;return 1;
 }
 void provider_tcp_drop(int slot) { fake.tcpDrop=slot; }
-void provider_tcp_close(void) { fake.tcpClose++; }
+void provider_tcp_sweep(int lan) { (void)lan; fake.tcpClose++; }
+int net_has(Net net,uint32_t at) { return !((at^net.net)&(net.bits?~0u<<(32-net.bits):0)); } /* as lan.c */
+void lan_reply(int slot,const unsigned char *p,int n) { (void)slot;(void)p;(void)n; assert(0); } /* no shared network here */
+static unsigned long parse_ip(const char *s) {
+    unsigned a,b,c,d;
+    assert(sscanf(s,"%u.%u.%u.%u",&a,&b,&c,&d)==4);
+    return a|b<<8|c<<16|(unsigned long)d<<24;
+}
 void provider_tcp_tick(void) { fake.tcpTicks++; }
 int provider_tcp_selftest(void) { return 1; }
 void exit_host_reply(int slot,const Octet *p,int n) {
@@ -112,6 +119,8 @@ static int udp_close(SOCKET s) {
 #define GetBestRoute lookup
 #define GetTickCount() (fake.now)
 #define WSAGetLastError() (fake.err)
+#define ntohl(x) _byteswap_ulong(x)
+#define inet_addr parse_ip
 #define socket udp_socket
 #define ioctlsocket udp_nonblocking
 #define connect udp_connect
@@ -152,7 +161,7 @@ static int datagram(Octet *p,int slot,unsigned port,const Octet *destination,int
     seal(p,len);
     return len;
 }
-static int forward(int slot,unsigned port,int payload) {
+static int relay(int slot,unsigned port,int payload) {
     Octet p[HS_IP_MTU+1];
     int len=datagram(p,slot,port,internet,payload);
     return provider_send(slot,p,len);
@@ -181,13 +190,13 @@ static void verify(int slot,int port,int payload) {
 }
 static void roundtrip(void) {
     begin();
-    assert(forward(1,2000,37));
+    assert(relay(1,2000,37));
     assert(fake.creates==1 && fake.txLength==37 && !memcmp(fake.fd[1].ip,internet,4));
     assert(u16(fake.fd[1].port)==5000 && fake.sends==1 && fake.nonblock==1);
     for (int i=0;i<37;i++) assert(fake.tx[i]==(Octet)(i+2));
-    assert(forward(1,2000,0) && fake.creates==1 && !fake.txLength);
-    assert(forward(2,2000,HS_IP_MTU-28) && fake.creates==2 && fake.txLength==HS_IP_MTU-28);
-    assert(forward(1,2001,8) && fake.creates==3);
+    assert(relay(1,2000,0) && fake.creates==1 && !fake.txLength);
+    assert(relay(2,2000,HS_IP_MTU-28) && fake.creates==2 && fake.txLength==HS_IP_MTU-28);
+    assert(relay(1,2001,8) && fake.creates==3);
     rx(1,71,1);verify(1,2000,71);
     rx(2,HS_IP_MTU-28,1);verify(2,2000,HS_IP_MTU-28);
     rx(3,0,1);verify(1,2001,0);
@@ -203,7 +212,7 @@ static void roundtrip(void) {
     assert(fake.tcpDrop==1 && fake.closes==2 && fake.fd[2].open && !fake.fd[1].open && !fake.fd[3].open);
     provider_drop(1);assert(fake.closes==2);
     provider_close();
-    assert(!provider_tick() && fake.closes==3 && !forward(2,2000,8));
+    assert(!provider_tick() && fake.closes==3 && !relay(2,2000,8));
     assert(!provider_public(internet));
 }
 static void restrictions(void) {
@@ -225,7 +234,7 @@ static void restrictions(void) {
     assert(fake.lookups==before && !fake.creates);
     for (int type=ROUTE_FAILED;type<=ROUTE_OTHER;type++) {
         fake.route=type;
-        assert(!provider_public(internet) && !forward(1,2000,7));
+        assert(!provider_public(internet) && !relay(1,2000,7));
     }
     assert(!fake.creates);
     fake.route=ROUTE_GATEWAY;
@@ -233,8 +242,8 @@ static void restrictions(void) {
     assert(!provider_send(2,p,n) && !provider_send(0,p,n) && !provider_send(1,p,n-1));
     p[28]^=1;assert(!provider_send(1,p,n));
     p[6]=0x20;seal(p,n);assert(!provider_send(1,p,n));
-    assert(!forward(1,2000,HS_IP_MTU-27) && !forward(1,0,9) && !fake.creates);
-    assert(forward(3,2001,4));
+    assert(!relay(1,2000,HS_IP_MTU-27) && !relay(1,0,9) && !fake.creates);
+    assert(relay(3,2001,4));
     rx(1,5,1);verify(3,2001,5);
     const int length=fake.replyLength;
     memcpy(p,fake.reply,(size_t)length);
@@ -244,10 +253,10 @@ static void restrictions(void) {
     memcpy(p+12,local,4);seal(p,length);provider_reply(3,p,length);
     memcpy(p+12,denied[3],4);seal(p,length);provider_reply(3,p,length);
     fake.route=ROUTE_DIRECT;rx(1,4,1);
-    assert(fake.replies==1 && !forward(3,2001,4));
+    assert(fake.replies==1 && !relay(3,2001,4));
     fake.route=ROUTE_GATEWAY;fake.moveLocal=1;fake.now+=1000;
     rx(1,2,1);
-    assert(!provider_public(internet) && fake.replies==1 && !forward(3,2001,4));
+    assert(!provider_public(internet) && fake.replies==1 && !relay(3,2001,4));
     fake.tableError=1;fake.now+=1000;
     assert(!provider_tick() && fake.closes==1 && !provider_public(internet));
     assert(!provider_begin());
@@ -258,38 +267,38 @@ static void restrictions(void) {
 static void limits(void) {
     begin();
     for (int slot=1;slot<=4;slot++) {
-        for (int i=0;i<32;i++) assert(forward(slot,3000u+(unsigned)i,1));
-        assert(!forward(slot,4000,1));
-        assert(forward(slot,3000,2));
+        for (int i=0;i<32;i++) assert(relay(slot,3000u+(unsigned)i,1));
+        assert(!relay(slot,4000,1));
+        assert(relay(slot,3000,2));
     }
-    assert(fake.creates==128 && !forward(5,3000,3));
+    assert(fake.creates==128 && !relay(5,3000,3));
     provider_drop(3);
-    assert(fake.closes==32 && forward(5,3000,3) && fake.creates==129);
+    assert(fake.closes==32 && relay(5,3000,3) && fake.creates==129);
     provider_close();assert(fake.closes==129);
     begin();
-    assert(forward(1,2000,1));
+    assert(relay(1,2000,1));
     fake.now+=29999;
     rx(1,9,1);
     assert(fake.replies==1 && !fake.closes);
     fake.now++;assert(provider_tick() && fake.closes==1); /* replies don't extend lifetime */
-    assert(forward(1,2000,1));
-    fake.now+=20000;assert(forward(1,2000,1) && fake.creates==2);
+    assert(relay(1,2000,1));
+    fake.now+=20000;assert(relay(1,2000,1) && fake.creates==2);
     fake.now+=10000;assert(provider_tick() && fake.closes==1);
-    fake.now+=20000;assert(forward(1,2000,1) && fake.creates==3 && fake.closes==2);
+    fake.now+=20000;assert(relay(1,2000,1) && fake.creates==3 && fake.closes==2);
 }
 static void errors(void) {
     begin();
-    fake.failOpen=1;assert(!forward(1,2000,8));
+    fake.failOpen=1;assert(!relay(1,2000,8));
     fake.failOpen=0;fake.connectError=1;
-    assert(!forward(1,2000,8) && fake.closes==1);
+    assert(!relay(1,2000,8) && fake.closes==1);
     fake.connectError=0;fake.sendError=WSAEWOULDBLOCK;
-    assert(!forward(1,2000,8) && fake.closes==1);
+    assert(!relay(1,2000,8) && fake.closes==1);
     fake.sendError=0;
-    assert(forward(1,2000,8) && fake.creates==2);
+    assert(relay(1,2000,8) && fake.creates==2);
     fake.sendError=WSAENETDOWN;
-    assert(!forward(1,2000,8) && fake.closes==2);
+    assert(!relay(1,2000,8) && fake.closes==2);
     fake.sendError=0;
-    assert(forward(1,2000,8));
+    assert(relay(1,2000,8));
     fake.recvError=WSAECONNRESET;
     assert(provider_tick() && fake.closes==3);
     provider_close();provider_close();

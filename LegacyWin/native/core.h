@@ -21,7 +21,7 @@ void api_read(const char *path,void (*display)(cJSON *data),void (*failed)(void)
 /* Saves a change, then acts when it was confirmed. */
 void api_save(const char *path,cJSON *body,Act saved);
 void core_trust(const char *ip);
-void core_ping(const char *ip,int shared,int count,unsigned id);
+void core_ping(const char *ip,const Device *share,int count,unsigned id); /* share: of another account, or NULL */
 void core_stop_ping(void);
 void core_login(const char *user,const char *password,const char *invite); /* invite NULL: sign in */
 void core_browser_login(void);

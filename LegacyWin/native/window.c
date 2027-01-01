@@ -12,6 +12,8 @@
 #include "app.h"
 #include "classic.h"
 #include "core.h"
+#include "console.h"
+#include "serve.h"
 #include "wire.h"
 
 enum { WM_JOB=WM_APP+1, WM_TRAY, WM_SHOWN, WM_REVEAL };
@@ -273,6 +275,19 @@ int win_browse(const char *url) {
     free(w);
     return result>32;
 }
+int win_run_setup(const WCHAR *path) {
+    WCHAR command[MAX_PATH+20],folder[MAX_PATH];
+    STARTUPINFOW s={0};
+    PROCESS_INFORMATION p;
+    s.cb=sizeof(s);
+    wsprintfW(command,L"\"%s\" --update",path);
+    lstrcpynW(folder,path,MAX_PATH);
+    *wcsrchr(folder,'\\')=0;
+    if (!CreateProcessW(path,command,NULL,NULL,FALSE,0,NULL,folder,&s,&p)) return 0;
+    CloseHandle(p.hThread);
+    CloseHandle(p.hProcess);
+    return 1;
+}
 /* An administrator whose programs run without these rights: Vista and later. */
 int win_can_elevate(void) {
     HANDLE token;
@@ -452,7 +467,7 @@ static int failed(DWORD code) {
     return 1;
 }
 int WINAPI wWinMain(HINSTANCE module,HINSTANCE before UNUSED,WCHAR *line,int show UNUSED) {
-    if (wcsstr(line,L"--self-test")) return classic_selftest() && gfx_init()?0:10;
+    if (wcsstr(line,L"--self-test")) return classic_selftest() && serve_selftest() && gfx_init()?0:10;
     int background=wcsstr(line,L"--background")!=NULL;
     A.demo=wcsstr(line,L"--preview")!=NULL;
     HANDLE only=NULL,event=NULL;
@@ -492,6 +507,7 @@ int WINAPI wWinMain(HINSTANCE module,HINSTANCE before UNUSED,WCHAR *line,int sho
         update_tray();
         add_tray();
         core_start();
+        console_listen();
     }
     arm();
     app_settle();

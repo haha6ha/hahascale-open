@@ -9,7 +9,7 @@ hahascale 把你的设备连成一个私人网络。设备之间的内容端到�
 | 目录 | 内容 | 版本 |
 | --- | --- | --- |
 | [Windows](Windows/README.md) | Windows 10 / 11 x64 客户端和安装程序，Rust | 2.3.0 |
-| [LegacyWin](LegacyWin/XP.md) | Windows 极致兼容版，XP SP3 至 Windows 10，C | 2.2.0-r1 |
+| [LegacyWin](LegacyWin/XP.md) | Windows 极致兼容版，XP SP3 至 Windows 10，C | 2.3.0-r1 |
 | `Android` | Android 5.0 及以上，Java 界面和 Rust 引擎 | 2.3.0 |
 | [Linux/app](Linux/app/package/INSTALL.md) | Linux 命令、后台服务和桌面窗口，Rust。支持 x86_64、aarch64、armv7、i686 | 2.3.0 |
 | `Native` | 各平台共用的 Rust 网络核心 | |
@@ -78,7 +78,7 @@ hahascale joins your devices into one private network. Traffic between devices i
 | Folder | Contents | Version |
 | --- | --- | --- |
 | [Windows](Windows/README.md) | Client and installer for Windows 10 / 11 x64, in Rust | 2.3.0 |
-| [LegacyWin](LegacyWin/XP.md) | Windows Ultra Compatible, for XP SP3 to Windows 10, in C | 2.2.0-r1 |
+| [LegacyWin](LegacyWin/XP.md) | Windows Ultra Compatible, for XP SP3 to Windows 10, in C | 2.3.0-r1 |
 | `Android` | Android 5.0 and later, a Java interface with a Rust engine | 2.3.0 |
 | [Linux/app](Linux/app/package/INSTALL.md) | Linux commands, background service and desktop window, in Rust. x86_64, aarch64, armv7 and i686 | 2.3.0 |
 | `Native` | The Rust network core shared by all platforms | |

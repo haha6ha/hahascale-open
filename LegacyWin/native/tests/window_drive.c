@@ -1,4 +1,4 @@
-/* Drives the real window for tests. Never linked into a release. The
+/* Drives the real window for window.mjs. Never linked into a release. The
  * first line of stdin is the port of the local fixture. */
 #ifndef CLASSIC_LOOPBACK_TEST
 #error Requires isolated HTTPS fixture
@@ -32,6 +32,7 @@ static void state(void) {
     cJSON *o=cJSON_CreateObject(),*list;
 #define INT(k,v) cJSON_AddNumberToObject(o,k,v)
 #define STR(k,v) cJSON_AddStringToObject(o,k,v)
+    STR("ask",asking()?asking():""); INT("shields",A.shields); INT("updateCheck",A.updateCheck);
     STR("page",A.screen.name); STR("note",A.bubble?A.bubble:""); STR("ip",A.myIp); STR("account",A.account);
     INT("session",A.session); INT("working",A.working); INT("changing",A.changing); INT("paused",A.paused); INT("frozen",A.frozen);
     INT("persistent",A.persistent); INT("retrying",retrying()); INT("stale",A.stale); INT("shared",A.sharedCount);
@@ -69,6 +70,8 @@ static void picture(const char *path) {
     fwrite(gfx_bits(),4,w*h,f);
     fclose(f);
 }
+int mock_post(const unsigned char *p,int n); /* card_mock.c */
+int mock_take(unsigned char *p);
 static void run(void *p UNUSED) {
     char *rest=strchr(line,' ');
     if (rest) *rest++=0; else rest=line+strlen(line);
@@ -99,10 +102,19 @@ static void run(void *p UNUSED) {
         stop_editing();
         puts(!lstrcmpiW(kind,L"Edit") && !strcmp(typed_text(rest),text)?"OK":"LOST");
     } else if (!strcmp(line,"YES")) { unask(1); puts("OK"); }
+    else if (!strcmp(line,"NO")) { unask(0); puts("OK"); }
     else if (!strcmp(line,"FILE")) { lstrcpynA(chosen,rest,sizeof(chosen)); puts("OK"); }
     else if (!strcmp(line,"ACCOUNT")) { open_account(NULL,0); puts("OK"); }
     else if (!strcmp(line,"HOME")) { go_home(NULL,0); puts("OK"); }
     else if (!strcmp(line,"PIC")) { picture(rest); puts("OK"); }
+    else if (!strcmp(line,"CARD")) { /* a packet as hex for the tunnel, if any. Returns those that came */
+        unsigned char p[1280];
+        int n=(int)strlen(rest)/2;
+        for (int i=0;i<n && i<1280;i++) { unsigned v=0; sscanf(rest+2*i,"%2x",&v); p[i]=(unsigned char)v; }
+        printf(!n || mock_post(p,n)?"+":"-");
+        for (int count=0;count<32 && (n=mock_take(p));count++) { putchar(' '); for (int i=0;i<n;i++) printf("%02x",p[i]); }
+        puts("");
+    }
     else if (!strcmp(line,"QUIT")) { quit(NULL,0); puts("OK"); }
     else puts("UNKNOWN");
     fflush(stdout);

@@ -1,5 +1,5 @@
-/* Only two endpoints: HTTPS commands and one ticket-authenticated WSS.
- * Both require a verified chain, host name, time and the embedded CA set.
+/* HTTPS commands, one ticket-authenticated WSS, and public downloads.
+ * All require a verified chain, host name, time and the embedded CA set.
  * No credentials are written to disk or sent to a redirect. */
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -24,15 +24,16 @@
 #ifdef CLASSIC_LOOPBACK_TEST
 #define HOST "classic.example.test"
 #define SITE HOST
-#define CONNECT_TO "127.0.0.1"
+#define CONNECT_TO(host) "127.0.0.1"
 #define PORT classic_test_port
 #else
 #define HOST "v2.haha2.cc.cd"
 #define SITE "haha2.cc.cd" /* public pages, without account data */
-#define CONNECT_TO HOST
+#define CONNECT_TO(host) (own_host(host)?HOST:(host))
 #define PORT 443
 #endif
 #define LIMIT (2 * 1024 * 1024)
+#define LARGEST (64 * 1024 * 1024) /* of a download */
 #define FIRST "HTTP/1.1 "
 #define COOKIE "__Host-p2plink="
 #define BODY_TIMEOUT 10000
@@ -201,15 +202,16 @@ static int retry(Stream *s, int code) {
     return 0;
 }
 
-static int dial(Stream *s,const char *host,int worker,DWORD limit) {
-    unsigned long known = connected_ipv4;
+static int own_host(const char *host) { return !strcmp(host,HOST) || !strcmp(host,SITE); }
+static int dial_over(Stream *s,const char *host,int worker,DWORD limit,int family) {
+    unsigned long known = own_host(host) && family==AF_INET?connected_ipv4:0;
     s->fd = INVALID_SOCKET;
     mbedtls_ssl_init(&s->ssl);
     s->worker = worker; s->limit = limit;
     s->err = HS_ERROR_NETWORK;
     if (cancelled(s)) return 0;
     struct addrinfo hints = {0}, *res = NULL;
-    hints.ai_family = AF_INET;
+    hints.ai_family = family;
     hints.ai_socktype = SOCK_STREAM;
     /* Bind every control request to the current authenticated socket's
      * address. Its /32 bypass is the only exception for this host when
@@ -222,18 +224,18 @@ static int dial(Stream *s,const char *host,int worker,DWORD limit) {
         entry.ai_addr=(struct sockaddr*)&fixed;
         entry.ai_addrlen=sizeof(fixed);
         res=&entry;
-    } else if (getaddrinfo(CONNECT_TO, NULL, &hints, &res) || !res) return 0;
+    } else if (getaddrinfo(CONNECT_TO(host), NULL, &hints, &res) || !res) return 0;
     s->start = GetTickCount();
     for (struct addrinfo *it = res; it && !cancelled(s); it = it->ai_next) {
-        if (it->ai_addrlen != sizeof(struct sockaddr_in)) continue;
-        struct sockaddr_in addr;
-        memcpy(&addr, it->ai_addr, sizeof(addr));
-        addr.sin_port = htons(PORT);
-        s->fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (it->ai_addrlen != (family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6))) continue;
+        struct sockaddr_storage addr = {0};
+        memcpy(&addr, it->ai_addr, it->ai_addrlen);
+        ((struct sockaddr_in *)&addr)->sin_port = htons(PORT); /* at the same place in both */
+        s->fd = socket(family, SOCK_STREAM, IPPROTO_TCP);
         if (s->fd == INVALID_SOCKET) break;
         u_long nonblock = 1;
         if (ioctlsocket(s->fd, FIONBIO, &nonblock) == 0 &&
-            (!connect(s->fd, (const struct sockaddr *)&addr, sizeof(addr)) ||
+            (!connect(s->fd, (const struct sockaddr *)&addr, (int)it->ai_addrlen) ||
              (WSAGetLastError() == WSAEWOULDBLOCK && retry(s, MBEDTLS_ERR_SSL_WANT_WRITE)))) break;
         closesocket(s->fd);
         s->fd = INVALID_SOCKET;
@@ -250,6 +252,14 @@ static int dial(Stream *s,const char *host,int worker,DWORD limit) {
     if (mbedtls_ssl_get_verify_result(&s->ssl) != 0) return 0;
     s->err = HS_ERROR_NETWORK;
     return 1;
+}
+static int dial(Stream *s,const char *host,int worker,DWORD limit) { return dial_over(s,host,worker,limit,AF_INET); }
+int wire_reach(int v6) {
+    Stream s;
+    DWORD from = GetTickCount();
+    int ok = dial_over(&s,HOST,0,5000,v6?AF_INET6:AF_INET);
+    destroy(&s);
+    return ok ? (int)(GetTickCount()-from) : -1;
 }
 static int send_all(Stream *s, const unsigned char *p, size_t n) {
     while (n && !cancelled(s)) {
@@ -321,10 +331,10 @@ static void read_cookie(char *p, Cookie *out) {
     if (secure && hidden && root) *out = c;
 }
 
-typedef struct { int status, length; int sent; Cookie cookie; } Head; /* sent: a Set-Cookie line */
+typedef struct { int status, length; int sent; Cookie cookie; char location[2048]; } Head; /* sent: a Set-Cookie line */
 /* The head of an answer. accept: of a WebSocket upgrade. */
 static int read_head(Stream *s, const char *accept, Head *h) {
-    char buf[4096];
+    char buf[16384]; /* GitHub sends lines above 4096 */
     int upgraded = 0, connected = 0, matched = 0, chunked = 0, bytes = -1;
     memset(h, 0, sizeof(*h));
     /* Invalid framing and invalid JSON are protocol errors. A failed read
@@ -348,7 +358,7 @@ static int read_head(Stream *s, const char *accept, Head *h) {
         if (!stricmp(buf,"Content-Length")) {
             if (bytes >= 0 || !*value || strlen(value) > 8 || value[strspn(value,"0123456789")]) return 0;
             bytes = atoi(value);
-            if (bytes > LIMIT) return 0;
+            if (bytes > LARGEST) return 0;
         } else if (!stricmp(buf,"Transfer-Encoding")) {
             if (chunked || stricmp(value,"chunked")) return 0;
             chunked = 1;
@@ -356,7 +366,8 @@ static int read_head(Stream *s, const char *accept, Head *h) {
             h->sent = 1;
             read_cookie(value, &h->cookie);
             SecureZeroMemory(buf, sizeof(buf));
-        } else if (accept && !stricmp(buf, "Upgrade") && !stricmp(value,"websocket")) upgraded++;
+        } else if (!stricmp(buf,"Location") && strlen(value)<sizeof(h->location)) strcpy(h->location,value);
+        else if (accept && !stricmp(buf, "Upgrade") && !stricmp(value,"websocket")) upgraded++;
         else if (accept && !stricmp(buf, "Connection") && !stricmp(value,"upgrade")) connected++;
         else if (accept && !stricmp(buf, "Sec-WebSocket-Accept") && !strcmp(value,accept)) matched++;
         else if (accept && (!stricmp(buf,"Sec-WebSocket-Extensions") || !stricmp(buf,"Sec-WebSocket-Protocol"))) return 0;
@@ -370,30 +381,45 @@ static int refusal(int status, int login) {
     return status >= 500 && status < 600 ? HS_ERROR_NETWORK : HS_ERROR_DEVICE;
 }
 
-static cJSON *read_json(Stream *s, int n, int limit) {
+/* The body, followed by a zero. The caller frees it. */
+static char *read_body(Stream *s, int n, int limit, size_t *length, void (*progress)(int)) {
     if (n>limit) return NULL;
     size_t capacity = (size_t)(n < 0 ? limit : n);
     char *buf = calloc(1, capacity + 1);
     if (!buf) return NULL;
-    cJSON *result = NULL;
     size_t used = 0;
     if (n >= 0) {
-        if (!exact(s, buf, n)) goto done;
-        used = n;
+        while (used < capacity) {
+            size_t part = min(capacity - used, 65536);
+            if (!exact(s, buf + used, part)) goto failed;
+            used += part;
+            if (progress) progress((int)used);
+        }
     } else {
         for (int i = 0;; ++i) {
             char size[32];
             if (i > 8192 || !line(s, size, sizeof(size)) || !*size || strlen(size) > 8 ||
-                size[strspn(size,"0123456789ABCDEFabcdef")]) goto done;
+                size[strspn(size,"0123456789ABCDEFabcdef")]) goto failed;
             unsigned long k = strtoul(size, NULL, 16);
-            if (k > capacity - used || !exact(s, buf + used, k) || !line(s, size, sizeof(size)) || size[0]) goto done;
+            if (k > capacity - used || !exact(s, buf + used, k) || !line(s, size, sizeof(size)) || size[0]) goto failed;
             used += k;
+            if (progress) progress((int)used);
             if (!k) break;
         }
     }
-    if (used && !memchr(buf, 0, used)) result = cJSON_ParseWithLengthOpts(buf, used + 1, NULL, 1);
-done:
+    *length = used;
+    return buf;
+failed:
     SecureZeroMemory(buf, capacity + 1);
+    free(buf);
+    return NULL;
+}
+static cJSON *read_json(Stream *s, int n, int limit) {
+    size_t used = 0;
+    char *buf = read_body(s, n, limit, &used, NULL);
+    if (!buf) return NULL;
+    cJSON *result = used && !memchr(buf, 0, used)?cJSON_ParseWithLengthOpts(buf, used + 1, NULL, 1):NULL;
+    SecureZeroMemory(buf, used + 1);
     free(buf);
     return result;
 }
@@ -589,8 +615,18 @@ void wire_call(WireReply *r, const char *path, const char *json, unsigned accoun
     SecureZeroMemory(&head,sizeof(head));
 }
 
-/* Do not pass cookies, account identifiers or a tunnel ticket to the
- * static release endpoint. Accept a bounded JSON response without redirects. */
+void wire_end(const WireLogin *login) {
+    Stream s;
+    Head head;
+    char extra[256];
+    snprintf(extra,sizeof(extra),"Accept: application/json\r\nX-P2P-Account: %s\r\nCookie: " COOKIE "%s\r\n",login->account,login->token);
+    if (dial(&s,HOST,0,2000) && send_request(&s,"logout","{}",extra)) read_head(&s,NULL,&head);
+    destroy(&s);
+    SecureZeroMemory(extra,sizeof(extra));
+}
+
+/* Do not pass cookies, account identifiers or a tunnel ticket to a
+ * public endpoint. Accept a bounded JSON response without redirects. */
 cJSON *wire_public(const char *path) {
     char request[200];
     Stream s;
@@ -603,7 +639,39 @@ cJSON *wire_public(const char *path) {
     destroy(&s);
     return result;
 }
-cJSON *wire_releases(void) { return wire_public("/releases.json"); }
+/* GitHub keeps its files on hosts of its own. */
+static int split(const char *url, char host[256], const char **path) {
+    static const char ending[]=".githubusercontent.com";
+    if (strncmp(url,"https://",8)) return 0;
+    size_t n=strcspn(url+=8,"/");
+    if (!n || n>255 || !url[n]) return 0;
+    memcpy(host,url,n); host[n]=0;
+    *path=url+n;
+    for (const char *p=*path;*p;p++) if (*p<=32 || *p>126) return 0;
+    return host[strspn(host,"abcdefghijklmnopqrstuvwxyz0123456789.-")]==0 &&
+        (!strcmp(host,"github.com") || (n>=sizeof(ending) && !strcmp(host+n+1-sizeof(ending),ending)));
+}
+char *wire_get(const char *path, int github, int limit, unsigned ms, int *size, void (*progress)(int)) {
+    char url[2048],request[2400],host[256]=SITE,*result=NULL;
+    Head *head=malloc(sizeof(*head));
+    if (!head) return NULL;
+    snprintf(url,sizeof(url),"https://github.com%s",path);
+    for (int i=0;i<5;i++) {
+        Stream s;
+        size_t used=0;
+        if (github && !split(url,host,&path)) break;
+        int n=snprintf(request,sizeof(request),
+            "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nUser-Agent: hahascale\r\n\r\n",path,host);
+        int got=dial(&s,host,0,ms) && send_all(&s,(unsigned char*)request,n) && read_head(&s,NULL,head),status=got?head->status:0;
+        if (status==200) result=read_body(&s,head->length,limit,&used,progress);
+        destroy(&s);
+        *size=(int)used;
+        if (!github || (status!=301 && status!=302 && status!=303 && status!=307 && status!=308)) break;
+        strcpy(url,head->location);
+    }
+    free(head);
+    return result;
+}
 static int websocket_accept(const char *key, char expected[32]) {
     unsigned char hash[20];
     char material[96];
@@ -716,6 +784,13 @@ int wire_selftest(void) {
     ok = ok && !c.found;
     read_cookie(good,&c);
     ok = ok && c.found && strlen(c.token)==43 && c.until>unix_ms();
+    static const char *const strange[]={"http://github.com/","https://github.com.evil.test/","https://evil.test/github.com","https://github.com:1/",
+        "https://a@github.com/","https://evilgithubusercontent.com/","https://.githubusercontent.com","https://github.com/a b","/x",""};
+    const char *path;
+    char host[256];
+    ok = ok && split("https://github.com/a/b",host,&path) && !strcmp(path,"/a/b") &&
+        split("https://release-assets.githubusercontent.com/x?y=1",host,&path) && !strcmp(host,"release-assets.githubusercontent.com");
+    for (int i=0;i<10;i++) ok = ok && !split(strange[i],host,&path);
     wire_free();
     return ok;
 }

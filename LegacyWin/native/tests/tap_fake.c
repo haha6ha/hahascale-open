@@ -18,7 +18,7 @@
 static struct {
     int pending,attached,media,badName,foreign,open,dhcp,address,deny,occupied,down,duplicate;
     int adds,failAt,delays,deletions,failDelete,cancels,wrongIp,fault,shortWrite,ready,manual,cancelled;
-    int dns,failHalf,lostGateway,automatic;
+    int dns,failHalf,lostGateway,automatic,classful;
     DWORD mtu,driverMtu,rows;
     MIB_IPFORWARDROW route[24];
     OVERLAPPED *reader,*writer;
@@ -158,6 +158,7 @@ static DWORD fakeIp(IPAddr addr,IPMask mask,DWORD index,PULONG context,PULONG in
     add(0x0acb0000,0xffff0000UL,IP,42);
     sim.route[sim.rows-1].dwForwardType=MIB_IPROUTE_TYPE_DIRECT;
     add(IP,0xffffffffUL,0x7f000001,1);
+    if (sim.classful) add(0x0affffff,0xffffffffUL,IP,42); /* seen on XP */
     return 0;
 }
 static DWORD fakeDeleteIp(ULONG context) {
@@ -279,6 +280,12 @@ int main(void) {
     reset();sim.automatic=1;add(0xa9fe0000,0xffff0000UL,0,42);
     assert(tap_open(515) && tap_check());tap_close();check_closed(2);
     reset();sim.automatic=1;sim.address=1;reject(TAP_CONFIG);
+    reset();sim.classful=1;assert(tap_open(515) && tap_check());
+    /* After a minute XP gives the adapter an automatic address too and moves the route to it. */
+    sim.route[sim.rows-1].dwForwardNextHop=htonl(0xa9feb38c);assert(tap_check());
+    assert(tap_exit(1,htonl(CONTROL)) && tap_check() && tap_exit(0,0));
+    add(0x0affffff,0xffffffffUL,0x0acb0001,42);assert(!tap_check() && tap_error()==TAP_CONFIG);check_closed(2);
+    reset();add(0x0affffff,0xffffffffUL,IP,42);reject(TAP_CONFIG);
     reset();assert(tap_open(515));assert(tap_check());
     assert(tap_read(packet)==1500);
     sim.wrongIp=1;assert(!tap_read(packet));sim.wrongIp=0;

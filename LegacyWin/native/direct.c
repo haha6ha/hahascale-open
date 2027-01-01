@@ -382,6 +382,7 @@ void direct_open(int self, int consent, unsigned long server, unsigned long lan)
     net.consent = !!consent;
     net.ticks = GetTickCount();
 }
+int direct_port(void) { return net.port; }
 void direct_control(const Byte *p, int n) {
     if (!net.self || net.paused || !p || n < 7 || memcmp(p, "HDP1", 4)) return;
     uint64_t now = clock_ms();

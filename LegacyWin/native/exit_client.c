@@ -206,6 +206,12 @@ int exit_client_answered(int peer) {
     return item && item->stage==OFFERED;
 }
 void exit_client_selected(ExitSelection *selection) { *selection=client.selected; }
+int exit_client_grant(int peer,ExitSelection *grant) {
+    Candidate *item=find(client.peers,client.count,peer);
+    if (!item || !item->identity.shared) return 0;
+    *grant=item->identity;
+    return 1;
+}
 int exit_client_searching(void) {
     DWORD now=GetTickCount();
     for (int i=0;i<client.count;i++) {
