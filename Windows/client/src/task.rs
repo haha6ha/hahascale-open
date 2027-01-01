@@ -17,7 +17,7 @@ use windows::{
 
 /// The copy is kept across updates so they need no new approval. Raise this
 /// when the program needs a newer helper, or a helper fix must reach users.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 pub const REMOVE: &str = "remove";
 
 pub fn name(user: &str) -> String {
@@ -37,12 +37,27 @@ pub fn root() -> io::Result<ITaskFolder> {
         service.GetFolder(&BSTR::from("\\")).map_err(failed)
     }
 }
-fn find() -> io::Result<IRegisteredTask> {
+fn find(name: &str) -> io::Result<IRegisteredTask> {
     // SAFETY: as above.
-    unsafe { root()?.GetTask(&BSTR::from(name(&user_sid(None)?))).map_err(failed) }
+    unsafe { root()?.GetTask(&BSTR::from(name)).map_err(failed) }
+}
+fn current() -> io::Result<IRegisteredTask> {
+    find(&name(&user_sid(None)?))
+}
+fn start(task: &IRegisteredTask, args: [&str; 4]) -> io::Result<()> {
+    // SAFETY: as above.
+    unsafe { task.RunEx(&arguments(&args)?, 0, 0, &BSTR::new()).map(|_| ()).map_err(failed) }
+}
+/// An older task removes itself and its copy.
+pub fn revoke_older(user: &str) {
+    for version in 1..VERSION {
+        if let Ok(task) = find(&format!("hahascale adapter v{version} {user}")) {
+            let _ = start(&task, [REMOVE, "0", "0", "0"]);
+        }
+    }
 }
 pub fn exists() -> bool {
-    find().is_ok()
+    current().is_ok()
 }
 pub fn arguments(args: &[&str]) -> io::Result<VARIANT> {
     // SAFETY: the array is owned by the returned variant, which frees it.
@@ -63,11 +78,13 @@ pub fn arguments(args: &[&str]) -> io::Result<VARIANT> {
     }
 }
 pub fn run(args: [&str; 4]) -> io::Result<()> {
-    // SAFETY: as above.
-    unsafe { find()?.RunEx(&arguments(&args)?, 0, 0, &BSTR::new()).map(|_| ()).map_err(failed) }
+    start(&current()?, args)
 }
 /// The task removes itself, so turning the option off needs no approval.
 pub fn revoke() -> bool {
+    if let Ok(user) = user_sid(None) {
+        revoke_older(&user);
+    }
     if !exists() {
         return true;
     }

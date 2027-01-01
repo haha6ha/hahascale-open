@@ -1,4 +1,4 @@
-# hahascale 2.4.0 · Windows x64
+# hahascale 2.4.1 · Windows x64
 
 [中文](#中文) · [English](#english)
 

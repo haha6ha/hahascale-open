@@ -71,6 +71,8 @@ pub fn create() -> io::Result<()> {
     })();
     if done.is_err() {
         let _ = std::fs::remove_dir_all(&folder);
+    } else {
+        crate::task::revoke_older(&user);
     }
     done
 }
